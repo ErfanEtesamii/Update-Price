@@ -1,64 +1,52 @@
-# Faraz Honar — Multi-Platform Price Updater
+# Update-Price: multi-platform price updater
 
-Reads product prices from a Google Sheet and updates them on seller
-platforms (DigiKala first) through their APIs, respecting a maximum 12%
-price-increase-per-update rule, with Bale as the control/reporting
-interface. Python only — no web UI.
+Reads product prices from a Google Sheet and updates them on seller platforms (DigiKala first) through their APIs. Every update respects a maximum price increase of 12% per run, and Telegram is the control and reporting interface. Python only, no web UI.
 
-## Status
+> **Status: not run against the live DigiKala API.** The whole flow is implemented against the DigiKala OpenAPI (OAS3) spec and is tested end to end with fully mocked HTTP (`tests/test_digikala_integration.py`). No real DigiKala request has ever been made by this code. `DRY_RUN=true` is the default and blocks every real DigiKala call.
 
-The full documented flow is implemented against the real DigiKala OAS3
-spec you provided: sheet product -> DigiKala link -> DKP code ->
-`GET /open-api/v1/variants?search[search_term]=<dkp>` -> matched variant's
-`id` (VARIANT_ID) and `price_list` (live reference price) ->  12% cap ->
-`PUT /open-api/v1/variants/{id}` (your tested endpoint, confirmed official).
-Token refresh is implemented against your tested reference script. Proven
-end-to-end with fully mocked HTTP in `tests/test_digikala_integration.py` —
-no real DigiKala request has ever been made by this code.
+## How it works
 
-`DRY_RUN=true` (the default) blocks **every** real DigiKala HTTP call —
-reads (variant search/detail) as well as the price-update write — per your
-instruction not to make any real request yet. With `DRY_RUN=true`, every
-product will correctly fail at the variant-resolution step with a message
-saying so; that's expected, not a bug. Token refresh additionally requires
-`DIGIKALA_ENABLE_TOKEN_REFRESH=true` before it will ever fire, independent
-of `DRY_RUN`.
+```
+Google Sheet row
+  -> DigiKala product link -> DKP code
+  -> GET /open-api/v1/variants?search[search_term]=<dkp>
+  -> matched variant: id (variant id) and price_list (live reference price)
+  -> 12% increase cap
+  -> PUT /open-api/v1/variants/{id}
+```
 
-One deliberate judgment call, not 100% verifiable without a live call: the
-list response has both `id` and `product_variant_id` fields per item — the
-spec's own field description confirms `id` = "variant id", so that's what's
-used. Worth a sanity check on your first live run.
+- With `DRY_RUN=true`, reads (variant search and detail) and the price-update write are both blocked, so every product fails at the variant-resolution step with a message saying so. That is expected behaviour, not a bug.
+- Token refresh is implemented too, but it only fires when `DIGIKALA_ENABLE_TOKEN_REFRESH=true`, independent of `DRY_RUN`.
+- One judgment call that cannot be fully verified without a live call: the list response has both `id` and `product_variant_id` per item. The spec describes `id` as the variant id, so that is what is used. Check it on the first live run.
 
 ## Project layout
 
 ```
 src/faraz_honar/
-  config.py              # Settings (env vars / .env)
-  core/                  # models, 12% pricing rule, retry helper, exceptions
-  sheets/                # Google Sheet <-> Product mapping (+ CSV fallback)
-  platforms/             # PlatformClient interface; digikala/, woocommerce/, etc. implementations
-  state/                 # SQLite: per-product/platform outcome history
-  update/service.py      # orchestrates sheet -> pricing -> platform -> state
-  telegram_bot/          # bot handlers, platform-selection keyboard, reports
-  scheduler/             # hourly recheck job (12%-capped products; off unless HOURLY_RECHECK_ENABLED=true)
-  main.py                # entrypoint: python -m faraz_honar.main
-config/sheet_mapping.yaml # sheet column-name -> field mapping (edit, don't touch code)
-tests/                    # pytest — all platform/Telegram calls are mocked
+  config.py            settings (env vars / .env)
+  core/                models, 12% pricing rule, retry helper, exceptions
+  sheets/              Google Sheet <-> Product mapping (+ CSV fallback)
+  platforms/           PlatformClient interface; digikala/, woocommerce/, ...
+  state/               SQLite: per-product/platform outcome history
+  update/service.py    orchestrates sheet -> pricing -> platform -> state
+  telegram_bot/        handlers, platform-selection keyboard, reports
+  scheduler/           hourly recheck job (off unless HOURLY_RECHECK_ENABLED=true)
+  main.py              entry point: python -m faraz_honar.main
+config/sheet_mapping.yaml   sheet column name -> field mapping (edit, don't touch code)
+tests/                      pytest; all platform and Telegram calls are mocked
 ```
 
-Adding a second platform = writing a `platforms/<name>/client.py` that
-implements `platforms.base.PlatformClient` and registering it in
-`platforms/registry.py`. Nothing else changes.
+Adding a platform means writing `platforms/<name>/client.py` that implements `platforms.base.PlatformClient` and registering it in `platforms/registry.py`. Nothing else changes.
 
 ## Setup
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
-cp .env.example .env   # then fill in real values, see below
+cp .env.example .env     # then fill in real values (see below)
 ```
 
-Run tests / lint / types:
+Run the tests, linter and type checker:
 
 ```bash
 .venv/bin/python -m pytest tests/ -v
@@ -66,8 +54,7 @@ Run tests / lint / types:
 .venv/bin/python -m mypy src
 ```
 
-Run the app (requires `BALE_BOT_TOKEN` at minimum; will otherwise exit
-with a clear error naming what's missing):
+Run the app (needs `TELEGRAM_BOT_TOKEN` at minimum, otherwise it exits with an error naming what is missing):
 
 ```bash
 .venv/bin/python -m faraz_honar.main
@@ -75,52 +62,32 @@ with a clear error naming what's missing):
 
 ## Configuration (`.env`)
 
-See `.env.example` for the full list with comments. Summary:
+See `.env.example` for the full list with comments.
 
 | Variable | Purpose |
 |---|---|
 | `DRY_RUN` | `true` = never send real price-update requests (default) |
 | `GOOGLE_SHEET_ID`, `GOOGLE_SERVICE_ACCOUNT_FILE` | live Google Sheets access |
-| `PRODUCT_SOURCE_CSV_PATH` | dev-only: read products from a local CSV instead |
+| `PRODUCT_SOURCE_CSV_PATH` | development only: read products from a local CSV instead |
 | `DIGIKALA_ACCESS_TOKEN`, `DIGIKALA_REFRESH_TOKEN` | bootstrap tokens (first run only; refreshed tokens persist to `DATA_DIR/tokens.json`) |
 | `DIGIKALA_ENABLE_TOKEN_REFRESH` | must be `true` for the refresh call to ever fire |
-| `WOOCOMMERCE_CONSUMER_KEY`, `WOOCOMMERCE_CONSUMER_SECRET` | Faraz Honar WooCommerce store (farazhonar.com) REST API credentials |
-| `BALE_BOT_TOKEN`, `BALE_ALLOWED_USER_IDS` | bot control interface + allowlist |
-| `TELEGRAM_CHAT_ID_1`..`TELEGRAM_CHAT_ID_10`, `TELEGRAM_CHAT_NAME_1`..`TELEGRAM_CHAT_NAME_10` | optional numbered per-person chats (see below) |
-| `MAX_PRICE_INCREASE_PCT`, `MAX_RETRY_ATTEMPTS`, `HOURLY_RECHECK_MINUTES` | business-rule knobs, default to spec values (0.12, 3, 60) |
+| `WOOCOMMERCE_CONSUMER_KEY`, `WOOCOMMERCE_CONSUMER_SECRET` | WooCommerce store REST API credentials |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_IDS` | bot control interface and allowlist |
+| `TELEGRAM_CHAT_ID_1..10`, `TELEGRAM_CHAT_NAME_1..10` | optional numbered per-person chats (see below) |
+| `MAX_PRICE_INCREASE_PCT`, `MAX_RETRY_ATTEMPTS`, `HOURLY_RECHECK_MINUTES` | business-rule settings, default `0.12`, `3`, `60` |
 
-### Numbered chats (`TELEGRAM_CHAT_ID_N` / `TELEGRAM_CHAT_NAME_N`)
+### Numbered chats
 
-Fully optional and additive — leaving all of `TELEGRAM_CHAT_ID_1..10` unset
-keeps the bot's authorization and messages exactly as before this feature.
-When set, each `TELEGRAM_CHAT_ID_N` (N = 1..10) is:
+Optional and additive. If `TELEGRAM_CHAT_ID_1..10` are all unset, authorization and messages work exactly as before. When set, each `TELEGRAM_CHAT_ID_N`:
 
-- **Authorized** to use the bot, on top of anyone already listed in
-  `BALE_ALLOWED_USER_IDS` (the two lists are unioned; the allowlist is
-  still fail-closed if both are empty).
-- **Notified** with a short "who did what" heads-up — e.g. `🔔 آقای اعتصامی
-  به‌روزرسانی قیمت‌های دیجی‌کالا را شروع کرد.` — whenever *any* configured
-  person starts a platform price update, except the person who triggered it.
-  Sending is best-effort and never blocks or fails the actual price-update
-  run.
+- is authorized to use the bot, on top of the ids in `TELEGRAM_ALLOWED_USER_IDS` (the two lists are unioned; the allowlist still fails closed if both are empty);
+- gets a short "who started what" notice whenever another configured person starts a platform price update. Sending is best-effort and never blocks or fails the update run.
 
-`TELEGRAM_CHAT_NAME_N` is an optional display name (e.g. a Persian name)
-shown in that notice for the matching `TELEGRAM_CHAT_ID_N`; if left blank,
-the raw chat id is shown instead. See `.env.example` for the exact format.
+`TELEGRAM_CHAT_NAME_N` is an optional display name for that notice. If it is blank, the raw chat id is shown.
 
-## Still needed from you
+## Before the first live run
 
-1. **Target price column confirmation** — `config/sheet_mapping.yaml`
-   currently guesses `target_price_column: "ق 140411"` based on the header
-   text pattern in your sample sheet. Confirm or correct it.
-2. **Google service-account credentials** — create a Google Cloud service
-   account, download its JSON key, share the sheet with its `client_email`
-   (Viewer is enough), set `GOOGLE_SERVICE_ACCOUNT_FILE` to the key path.
-3. **DigiKala access token** (and refresh token) — you said you'd send these
-   separately. Put them in `.env` as `DIGIKALA_ACCESS_TOKEN` /
-   `DIGIKALA_REFRESH_TOKEN` (or `DATA_DIR/tokens.json`).
-4. **Your go-ahead to flip `DRY_RUN=false`** once you want a real (still
-   just read-only at first, if you like) DigiKala call — nothing else is
-   blocking that switch.
-5. Telegram bot token and allowed user ID are already set in your local
-   `.env` (git-ignored) — nothing further needed there.
+1. Confirm the target price column in `config/sheet_mapping.yaml` (`target_price_column`, currently a guess based on the sample sheet's header pattern).
+2. Create a Google Cloud service account, download its JSON key, share the sheet with its `client_email` (Viewer is enough) and set `GOOGLE_SERVICE_ACCOUNT_FILE`.
+3. Put the DigiKala access and refresh tokens in `.env` (or `DATA_DIR/tokens.json`).
+4. Set `DRY_RUN=false` only when you are ready for a real call. Start with read-only checks if possible.
