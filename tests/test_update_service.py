@@ -24,7 +24,7 @@ from faraz_honar.sheets.mapping import SheetMapping
 from faraz_honar.state.db import session
 from faraz_honar.state.repository import StateRepository
 from faraz_honar.update.price_check import CheckSelection, CheckStatus
-from faraz_honar.update.service import PriceUpdateService
+from faraz_honar.update.service import PriceUpdateService, ResumeInfo
 
 
 class FakeProductSource(ProductSource):
@@ -42,6 +42,7 @@ class FakePlatformClient(PlatformClient):
     name = "digikala"
 
     def __init__(self):
+        self.known_prices: dict[str, int] = {}
         self.update_calls: list[tuple[str, int]] = []
         self.variant_id_by_product: dict[str, str] = {}
         self.reference_price_override: dict[str, int] = {}
@@ -59,6 +60,9 @@ class FakePlatformClient(PlatformClient):
             return override
         assert product.reference_price is not None
         return product.reference_price
+
+    def known_current_price(self, variant_id: str) -> int | None:
+        return self.known_prices.get(variant_id)
 
     def update_price(self, variant_id: str, new_price: int) -> None:
         self.update_calls.append((variant_id, new_price))
@@ -118,6 +122,28 @@ def _service(
         # with error_rounds_enabled=True and cooldown 0.
         error_rounds_enabled=False,
     )
+
+
+def test_price_already_in_place_is_not_sent_again(tmp_path: Path):
+    client = FakePlatformClient()
+    client.known_prices["V-p1"] = 1_100_000  # the platform already sells at the target
+    service = _service(tmp_path, [_product(reference_price=1_000_000, target_price=1_100_000)], client)
+
+    result = service.run(["digikala"], triggered_by="test")["digikala"].results[0]
+
+    assert result.status == OutcomeStatus.SKIPPED_NO_CHANGE
+    assert client.update_calls == []
+
+
+def test_a_different_known_price_is_still_updated(tmp_path: Path):
+    client = FakePlatformClient()
+    client.known_prices["V-p1"] = 1_050_000
+    service = _service(tmp_path, [_product(reference_price=1_000_000, target_price=1_100_000)], client)
+
+    result = service.run(["digikala"], triggered_by="test")["digikala"].results[0]
+
+    assert result.status == OutcomeStatus.SUCCESS
+    assert client.update_calls == [("V-p1", 1_100_000)]
 
 
 def test_successful_update_within_12pct(tmp_path: Path):
@@ -1826,3 +1852,93 @@ def test_plan_price_check_rejects_an_unknown_platform(tmp_path: Path):
 
     with pytest.raises(ConfigurationError):
         service.plan_price_check(["nope"], [_check_product("a", "digikala")])
+
+
+# -- resumable runs (run_queue) --------------------------------------------------
+
+
+def _three_products():
+    return [
+        _product(internal_id=i, target_price=1_000_000, reference_price=900_000) for i in ("a", "b", "c")
+    ]
+
+
+def test_a_run_that_is_cut_off_leaves_its_unprocessed_products_in_the_queue(tmp_path: Path):
+    client = FakePlatformClient()
+    service = _service(tmp_path, _three_products(), client)
+
+    class Killed(BaseException):
+        """Stands in for the process dying: nothing after it may run."""
+
+    done: list[str] = []
+
+    def on_result(result):
+        done.append(result.product.internal_id)
+        if result.product.internal_id == "a":
+            raise Killed
+
+    # BaseException skips every `except Exception`, but `finally` blocks still
+    # run in-process; a real kill skips those too, so simulate it by making the
+    # queue close a no-op, exactly what never reaching it means.
+    repo = service.state_repository
+    repo.queue_close = lambda queue_id: None  # type: ignore[method-assign]
+    with pytest.raises(Killed):
+        service.run(["digikala"], triggered_by="t", on_result=on_result,
+                    resume=ResumeInfo(chat_id=7, kind="run"))
+
+    queues = StateRepository(tmp_path / "state.db").list_open_queues()
+    assert len(queues) == 1
+    assert queues[0].platform == "digikala"
+    assert queues[0].chat_id == 7
+    assert queues[0].product_ids == ["b", "c"]  # "a" was done
+
+
+def test_a_finished_run_leaves_nothing_to_resume(tmp_path: Path):
+    service = _service(tmp_path, _three_products(), FakePlatformClient())
+
+    service.run(["digikala"], triggered_by="t", resume=ResumeInfo(chat_id=7, kind="run"))
+
+    assert service.state_repository.list_open_queues() == []
+
+
+def test_a_run_stopped_by_the_person_is_not_resumed(tmp_path: Path):
+    service = _service(tmp_path, _three_products(), FakePlatformClient())
+    seen: list[str] = []
+
+    service.run(
+        ["digikala"],
+        triggered_by="t",
+        on_result=lambda r: seen.append(r.product.internal_id),
+        should_cancel=lambda: bool(seen),
+        resume=ResumeInfo(chat_id=7, kind="run"),
+    )
+
+    assert seen == ["a"]
+    assert service.state_repository.list_open_queues() == []
+
+
+def test_continuing_a_cut_off_run_replaces_its_old_queue(tmp_path: Path):
+    service = _service(tmp_path, _three_products(), FakePlatformClient())
+    repo = service.state_repository
+    old = repo.queue_create(
+        platform="digikala", triggered_by="t", chat_id=7, kind="run", batch_after=[], product_ids=["b", "c"]
+    )
+
+    service.rerun_specific_products(
+        "digikala", ["b", "c"], triggered_by="t", resume=ResumeInfo(chat_id=7, kind="retry", replaces=old)
+    )
+
+    assert repo.list_open_queues() == []
+
+
+def test_a_batch_queue_remembers_the_platforms_still_to_run(tmp_path: Path):
+    repo = StateRepository(tmp_path / "state.db")
+    repo.queue_create(
+        platform="digikala", triggered_by="t", chat_id=7, kind="batch",
+        batch_after=["basalam", "snappshop_tehran"], product_ids=["x"],
+    )
+
+    (queue,) = repo.list_open_queues()
+
+    assert queue.kind == "batch"
+    assert queue.batch_after == ["basalam", "snappshop_tehran"]

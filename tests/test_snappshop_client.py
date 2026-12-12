@@ -1177,3 +1177,42 @@ def test_price_step_is_10_rial_and_expected_price_rounds_down():
     assert client.price_step_rial == 10
     assert client.expected_price_for_target(1_234_567) == 1_234_560
     assert client.expected_price_for_target(1_234_560) == 1_234_560  # already a multiple
+
+
+@patch("faraz_honar.platforms.snappshop.client.time.sleep")
+@patch("faraz_honar.platforms.snappshop.client.requests.request")
+def test_429_waits_and_retries_the_same_request(mock_request: MagicMock, mock_sleep: MagicMock):
+    limited = MagicMock(status_code=429, text="rate limited", headers={})
+    mock_request.side_effect = [limited, limited, _page_response([_item()])]
+    client = _client()
+    response = client._request("GET", "/vendors/0dPKQ4/products", params={"page": 1})
+    assert response.status_code == 200
+    assert mock_request.call_count == 3
+    # 15s, then 30s (exponential, capped at 60s)
+    assert [c.args[0] for c in mock_sleep.call_args_list] == [15.0, 30.0]
+
+
+@patch("faraz_honar.platforms.snappshop.client.time.sleep")
+@patch("faraz_honar.platforms.snappshop.client.requests.request")
+def test_429_honours_retry_after_but_caps_at_60s(mock_request: MagicMock, mock_sleep: MagicMock):
+    mock_request.side_effect = [
+        MagicMock(status_code=429, text="", headers={"Retry-After": "300"}),
+        _page_response([_item()]),
+    ]
+    _client()._request("GET", "/vendors/0dPKQ4/products")
+    assert [c.args[0] for c in mock_sleep.call_args_list] == [60.0]
+
+
+@patch("faraz_honar.platforms.snappshop.client.time.sleep")
+@patch("faraz_honar.platforms.snappshop.client.requests.request")
+def test_429_gives_up_after_max_retries_as_non_retryable_error(
+    mock_request: MagicMock, mock_sleep: MagicMock
+):
+    mock_request.return_value = MagicMock(status_code=429, text="rate limited", headers={})
+    client = _client(rate_limit_max_retries=2)
+    with pytest.raises(PlatformAPIError) as excinfo:
+        client.resolve_variant_id(_product())
+    assert excinfo.value.status_code == 429
+    assert excinfo.value.retryable is False
+    assert mock_request.call_count == 3  # first try + 2 retries
+    assert mock_sleep.call_count == 2

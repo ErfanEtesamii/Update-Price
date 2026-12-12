@@ -14,6 +14,14 @@ from faraz_honar.telegram_bot.keyboards import (
     BTN_STATUS,
     BTN_STOP,
     BTN_CLEAR_DATABASE,
+    BTN_NETWORK_STATUS,
+    BTN_SECTION_PRICE,
+    BTN_TICKET_STATUS,
+    BTN_SECTION_REFERENCE,
+    BTN_SECTION_TOOLS,
+    BTN_REFERENCE_STATUS,
+    BTN_RAISE_REFERENCE,
+    BTN_REFERENCE_PRICE,
     build_main_menu_keyboard,
     build_platform_keyboard,
     build_platform_submenu_keyboard,
@@ -114,25 +122,52 @@ def test_callback_data_rejects_bad_prefix():
 # -- Persistent reply-keyboard menu (control-panel UI) ---------------------------
 
 
-def test_main_menu_keyboard_has_expected_buttons():
-    markup = build_main_menu_keyboard()
-    labels = {b.text for row in markup.keyboard for b in row}
-    assert labels == {
-        BTN_SELECT_PLATFORM,
-        BTN_LAST_STATUS,
-        BTN_CHECK_PRICES,
-        BTN_STATUS,
-        BTN_STOP,
-        BTN_CLEAR_DATABASE,
+def _labels(markup):
+    return {b.text for row in markup.keyboard for b in row}
+
+
+def test_main_menu_lists_only_the_sections():
+    from faraz_honar.telegram_bot.keyboards import BTN_SECTION_AUTO, BTN_SECTION_MANUAL
+
+    assert _labels(build_main_menu_keyboard()) == {BTN_SECTION_AUTO, BTN_SECTION_MANUAL, BTN_SECTION_TOOLS}
+
+
+def test_manual_section_holds_every_price_and_reference_button():
+    from faraz_honar.telegram_bot.keyboards import build_manual_section_keyboard
+
+    assert _labels(build_manual_section_keyboard()) == {
+        BTN_SELECT_PLATFORM, BTN_CHECK_PRICES, BTN_REFERENCE_PRICE, BTN_RAISE_REFERENCE,
+        BTN_TICKET_STATUS, BTN_REFERENCE_STATUS, BTN_STATUS, BTN_STOP, BTN_BACK,
     }
 
 
-def test_main_menu_keyboard_puts_clear_database_next_to_stop():
-    """Kept in the same row as BTN_STOP so the main menu stays compact (the
-    destructive action is still guarded by a yes/no confirmation)."""
-    markup = build_main_menu_keyboard()
-    stop_row = next(row for row in markup.keyboard if any(b.text == BTN_STOP for b in row))
-    assert [b.text for b in stop_row] == [BTN_STOP, BTN_CLEAR_DATABASE]
+def test_auto_keyboard_has_platforms_all_status_stop_back():
+    from faraz_honar.telegram_bot.keyboards import BTN_ALL_PLATFORMS, BTN_AUTO_STATUS, build_auto_keyboard
+
+    labels = _labels(build_auto_keyboard(["digikala", "digikala2"]))
+    assert labels == {
+        platform_button_label("digikala"), platform_button_label("digikala2"),
+        BTN_ALL_PLATFORMS, BTN_AUTO_STATUS, BTN_STOP, BTN_BACK,
+    }
+
+
+def test_every_action_button_lives_in_exactly_one_section_with_a_back_button():
+    from faraz_honar.telegram_bot.keyboards import (
+        build_price_section_keyboard,
+        build_reference_section_keyboard,
+        build_tools_section_keyboard,
+    )
+
+    sections = [
+        build_price_section_keyboard(),
+        build_reference_section_keyboard(),
+        build_tools_section_keyboard(),
+    ]
+    assert _labels(sections[0]) == {BTN_SELECT_PLATFORM, BTN_CHECK_PRICES, BTN_STATUS, BTN_STOP, BTN_BACK}
+    assert _labels(sections[1]) == {BTN_REFERENCE_PRICE, BTN_RAISE_REFERENCE, BTN_REFERENCE_STATUS, BTN_TICKET_STATUS, BTN_BACK}
+    assert _labels(sections[2]) == {BTN_LAST_STATUS, BTN_NETWORK_STATUS, BTN_CLEAR_DATABASE, BTN_BACK}
+    for markup in sections:
+        assert all(len(row) <= 2 for row in markup.keyboard)
 
 
 def test_main_menu_keyboard_is_persistent_and_resized():
@@ -287,7 +322,7 @@ def test_platform_submenu_packs_platform_buttons_two_per_row():
 
 def test_main_menu_keyboard_is_compact_with_at_most_two_buttons_per_row():
     rows = build_main_menu_keyboard().keyboard
-    assert len(rows) <= 3
+    assert len(rows) <= 2
     assert all(len(row) <= 2 for row in rows)
 
 

@@ -64,6 +64,13 @@ class PlatformClient(ABC):
         """
         return self.get_reference_price(product, variant_id)
 
+    def known_current_price(self, variant_id: str) -> int | None:
+        """The selling price the platform ALREADY reported while the product was
+        looked up (e.g. from a bulk catalog read) - no request is made here.
+        None means "not known": the update then simply goes ahead. Used to skip
+        sending a price that is already in place."""
+        return None
+
     def expected_price_for_target(self, target_price: int) -> int:
         """What the sheet's price becomes on this platform after update_price's
         own rounding (floor to `price_step_rial`)."""
@@ -78,6 +85,16 @@ class PlatformClient(ABC):
     def finish_price_check(self) -> None:
         """Called once after a platform's price check ends (also on cancel or
         failure). Override to release whatever prepare_price_check built."""
+
+    def prepare_price_update(self, product_count: int = 0) -> None:
+        """Called once before a platform's PRICE UPDATE run with the number of
+        products about to be processed. Override only where one bulk read is
+        provably equivalent to the per-product lookups (DigiKala variants) AND
+        cheaper for that many products. Default: nothing - updates keep
+        resolving products one by one."""
+
+    def finish_price_update(self) -> None:
+        """Called once after the update run ends (also on cancel or failure)."""
 
     def estimate_check_seconds(self, product_count: int) -> float:
         """Rough upper bound for checking `product_count` products, used only

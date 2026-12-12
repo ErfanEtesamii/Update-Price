@@ -150,6 +150,19 @@ def compute_platform_backlog(
     )
 
 
+@dataclass(frozen=True)
+class ResumeInfo:
+    """Makes a run resumable: while it runs, the products still to do are kept
+    in the state DB (run_queue), so after a restart the run can continue with
+    just those. `replaces` is the id of the cut-off queue this run continues
+    (closed as soon as the new queue exists)."""
+
+    chat_id: int | None
+    kind: str  # "run" | "retry" | "apply_checked" | "batch"
+    batch_after: tuple[str, ...] = ()
+    replaces: int | None = None
+
+
 class PriceUpdateService:
     def __init__(
         self,
@@ -173,6 +186,11 @@ class PriceUpdateService:
     @property
     def available_platforms(self) -> list[str]:
         return list(self._platform_registry.keys())
+
+    def platform_client(self, platform_name: str) -> PlatformClient:
+        """The registered client of one platform (read-only use by the Telegram
+        reference-price flow, which needs DigikalaClient.get_price_boundary)."""
+        return self._require_client(platform_name)
 
     @property
     def state_repository(self) -> StateRepository:
@@ -203,6 +221,7 @@ class PriceUpdateService:
         on_result: Callable[[UpdateResult], None] | None = None,
         on_round_start: Callable[[int, int], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
+        resume: ResumeInfo | None = None,
     ) -> dict[str, RunSummary]:
         """Full run: every ELIGIBLE product in the sheet (has both a
         platform reference and a target price — see _is_eligible), for each
@@ -243,12 +262,17 @@ class PriceUpdateService:
                 on_result=on_result,
                 on_round_start=on_round_start,
                 should_cancel=should_cancel,
+                resume=resume,
             )
             summaries[platform_name] = summary
         return summaries
 
     def recheck_capped_products(
-        self, platform_names: list[str], *, triggered_by: str = "scheduler:hourly"
+        self,
+        platform_names: list[str],
+        *,
+        triggered_by: str = "scheduler:hourly",
+        should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, RunSummary]:
         """Re-attempt only products still capped by the 12% rule (spec
         section 8). Called by the hourly scheduler job.
@@ -281,7 +305,9 @@ class PriceUpdateService:
                     continue
                 capped_products.append(product)
 
-            summary = self._run_products(client, capped_products, triggered_by=triggered_by)
+            summary = self._run_products(
+                client, capped_products, triggered_by=triggered_by, should_cancel=should_cancel
+            )
             summaries[platform_name] = summary
         return summaries
 
@@ -298,6 +324,7 @@ class PriceUpdateService:
         on_round_start: Callable[[int, int], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
         require_check_eligible: bool = False,
+        resume: ResumeInfo | None = None,
     ) -> RunSummary:
         """Re-attempt only the given `product_ids` for one platform — used by
         the Telegram "retry failed only" confirmation (spec: the products
@@ -364,6 +391,7 @@ class PriceUpdateService:
             on_result=on_result,
             on_round_start=on_round_start,
             should_cancel=should_cancel,
+            resume=resume,
         )
 
     # -- Read-only price check -------------------------------------------------
@@ -524,6 +552,7 @@ class PriceUpdateService:
         on_result: Callable[[UpdateResult], None] | None = None,
         on_round_start: Callable[[int, int], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
+        resume: ResumeInfo | None = None,
     ) -> RunSummary:
         """Processes `products` for one platform, then re-runs the ones that
         failed only because of a transient error ("error rounds").
@@ -566,7 +595,28 @@ class PriceUpdateService:
         # existed). Insertion order == sheet order, and a retry replaces the
         # value in place, so the order never changes.
         final_results: dict[int, UpdateResult] = {}
+        # Resumable run: remember which products are still to do (see ResumeInfo).
+        queue_id: int | None = None
+        if resume is not None:
+            try:
+                queue_id = self._state_repository.queue_create(
+                    platform=client.name,
+                    triggered_by=triggered_by,
+                    chat_id=resume.chat_id,
+                    kind=resume.kind,
+                    batch_after=list(resume.batch_after),
+                    product_ids=[p.internal_id for p in products],
+                )
+                if resume.replaces is not None:
+                    self._state_repository.queue_close(resume.replaces)
+            except Exception:  # noqa: BLE001 - resuming is a convenience; the run itself must go on
+                logger.exception("Could not record the resume queue for '%s'", client.name)
+                queue_id = None
         rounds_done = 0  # extra rounds after the first
+        try:
+            client.prepare_price_update(len(products))  # optional bulk read for big runs
+        except Exception:  # noqa: BLE001 - an optimisation only; per-product lookups still work
+            logger.exception("Preparing the price update for '%s' failed; continuing without it", client.name)
         try:
             pending: list[int] = list(range(len(products)))
             round_no = 1
@@ -584,6 +634,7 @@ class PriceUpdateService:
                     on_price_resolved=on_price_resolved,
                     on_result=on_result,
                     should_cancel=should_cancel,
+                    queue_id=queue_id,
                 )
                 if round_no > 1:
                     rounds_done += 1
@@ -644,6 +695,10 @@ class PriceUpdateService:
             # processed before the stop/crash. Exactly one run_product_results
             # row (and one RunSummary entry) per product: its final outcome.
             try:
+                client.finish_price_update()
+            except Exception:  # noqa: BLE001 - cleanup must never hide the result
+                logger.exception("Finishing the price update for '%s' failed", client.name)
+            try:
                 for result in final_results.values():
                     summary.add_result(result)
                     self._state_repository.record_run_product_result(run_id, result)
@@ -652,6 +707,14 @@ class PriceUpdateService:
                 self._state_repository.finish_run(
                     run_id, summary=summary, finished_at=datetime.now(UTC)
                 )
+                # Reached only when the run ended by itself or was stopped; a
+                # process that is killed never gets here, so its queue stays
+                # and the run resumes at the next start.
+                if queue_id is not None:
+                    try:
+                        self._state_repository.queue_close(queue_id)
+                    except Exception:  # noqa: BLE001
+                        logger.exception("Could not close the resume queue for '%s'", client.name)
         return summary
 
     def _process_round(
@@ -665,6 +728,7 @@ class PriceUpdateService:
         on_price_resolved: Callable[[Product, str, int], None] | None,
         on_result: Callable[[UpdateResult], None] | None,
         should_cancel: Callable[[], bool] | None,
+        queue_id: int | None = None,
     ) -> bool:
         """One pass over `products[i] for i in indices`. Stores each outcome in
         final_results (replacing any earlier one) and in product_state right
@@ -684,6 +748,11 @@ class PriceUpdateService:
             )
             final_results[index] = result
             self._state_repository.record_result(result)
+            if queue_id is not None:
+                try:
+                    self._state_repository.queue_item_done(queue_id, products[index].internal_id)
+                except Exception:  # noqa: BLE001
+                    logger.exception("Could not update the resume queue")
             if on_result is not None:
                 on_result(result)
         return False
@@ -761,6 +830,19 @@ class PriceUpdateService:
                     max_increase_pct=self._max_increase_pct,
                     apply_cap=platform in CAPPED_PLATFORMS,
                 )
+                known = client.known_current_price(variant_id)
+                if known is not None and known == client.expected_price_for_target(decision.price_to_apply):
+                    # Already selling at this price: nothing to send (no PUT, no write delay).
+                    return UpdateResult(
+                        product=product,
+                        platform=platform,
+                        status=OutcomeStatus.SKIPPED_NO_CHANGE,
+                        previous_price=decision.reference_price,
+                        applied_price=known,
+                        target_price=decision.target_price,
+                        variant_id=variant_id,
+                        attempts=attempt,
+                    )
                 client.update_price(variant_id, decision.price_to_apply)
             except Exception as exc:  # noqa: BLE001 - classified below, never swallowed
                 last_error = exc

@@ -342,3 +342,22 @@ def test_rows_to_products_without_colors_excludes_nothing():
     )
     (product,) = rows_to_products(["اسم", "اسم جدید", "قیمت", "دیجی کالا اصلی"], [["A", "A", "1", "111"]], mapping)
     assert product.color_excluded_platforms == frozenset()
+
+
+def test_same_name_rows_get_unique_internal_ids():
+    """A regular row and its "مناسبتی" twin share "اسم" but are different
+    listings: ids must differ so id-keyed lookups never collapse them."""
+    header = ["اسم", "اسم جدید", "قیمت", "قیمت اصلی"]
+    rows = [
+        ["پک هدیه چاپا 1", "پک هدیه چاپا 1", "1", "1,120,000"],
+        ["پک هدیه چاپا 1", "پک هدیه چاپا 1 مناسبتی", "1", "1,120,000"],
+        ["پک هدیه چاپا 1", "پک هدیه چاپا 1 مناسبتی", "1", "1,120,000"],
+        ["کالای دیگر", "کالای دیگر", "1", "5"],
+    ]
+    products = rows_to_products(header, rows, _TEST_MAPPING)
+    ids = [p.internal_id for p in products]
+    assert len(set(ids)) == 4
+    assert ids[0] == "پک هدیه چاپا 1"  # first keeps the plain name
+    assert ids[3] == "کالای دیگر"
+    assert ids[1] == "پک هدیه چاپا 1 | پک هدیه چاپا 1 مناسبتی"
+    assert ids[2].endswith("#2")

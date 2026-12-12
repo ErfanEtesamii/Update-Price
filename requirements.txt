@@ -17,3 +17,4 @@ ruff>=0.4
 mypy>=1.9
 types-PyYAML
 types-requests
+playwright>=1.44

@@ -967,7 +967,10 @@ def test_price_check_preload_walks_every_page(mock_request: MagicMock, tmp_path:
 
 
 @patch("faraz_honar.platforms.digikala.client.requests.request")
-def test_price_check_falls_back_to_search_when_the_listing_fails(mock_request: MagicMock, tmp_path: Path):
+def test_price_check_falls_back_to_search_when_the_listing_fails(
+    mock_request: MagicMock, tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr("faraz_honar.platforms.digikala.client._CATALOG_PAGE_RETRY_WAITS", ())
     mock_request.side_effect = [
         MagicMock(status_code=500, text="boom"),  # catalog listing fails -> never raises
         _search_response([_catalog_item(1, 111)]),  # per-product search still works

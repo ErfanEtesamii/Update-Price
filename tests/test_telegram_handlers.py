@@ -16,19 +16,24 @@ message, right lists, no per-product spam).
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import tempfile
 import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+
+import pytest
 from unittest.mock import AsyncMock, MagicMock
 
 from openpyxl import load_workbook
 
 from faraz_honar.config import Settings
 from faraz_honar.core.models import OutcomeStatus, Product, RunSummary, UpdateResult
-from faraz_honar.telegram_bot import handlers
+from faraz_honar.telegram_bot import auto_process, handlers
 from faraz_honar.telegram_bot.keyboards import (
+    platform_button_label,
     BTN_ALL_PLATFORMS,
     BTN_CHECK_PRICES,
     BTN_CONFIRM_NO,
@@ -44,6 +49,7 @@ from faraz_honar.telegram_bot.reporting import (
     format_price_check_all_busy_message,
     format_price_check_nothing_to_check_message,
 )
+from faraz_honar.state.repository import QueuedRun
 from faraz_honar.telegram_bot.state import PlatformJobManager
 from faraz_honar.state.repository import ProductStateRow, RunReportRow
 from faraz_honar.update.price_check import (
@@ -100,6 +106,8 @@ class FakeService:
     ):
         self.available_platforms = list(available_platforms)
         self.run_calls: list[list[str]] = []
+        self.resume_infos: list = []
+        self.recheck_hooks: list = []
         self.recheck_calls: list[list[str]] = []
         self.rerun_specific_calls: list[tuple[str, list[str]]] = []
         self._run_impl = run_impl
@@ -123,18 +131,21 @@ class FakeService:
         )
 
     def run(self, platform_names, *, triggered_by, **hooks):
+        self.resume_infos.append(hooks.pop("resume", None))
         self.run_calls.append(list(platform_names))
         if self._run_impl is not None:
             return self._run_impl(platform_names, triggered_by=triggered_by, **hooks)
         return {p: RunSummary(platform=p, triggered_by=triggered_by) for p in platform_names}
 
-    def recheck_capped_products(self, platform_names, *, triggered_by="scheduler:hourly"):
+    def recheck_capped_products(self, platform_names, *, triggered_by="scheduler:hourly", **hooks):
         self.recheck_calls.append(list(platform_names))
+        self.recheck_hooks.append(hooks)
         if self._recheck_impl is not None:
             return self._recheck_impl(platform_names, triggered_by=triggered_by)
         return {p: RunSummary(platform=p, triggered_by=triggered_by) for p in platform_names}
 
     def rerun_specific_products(self, platform, product_ids, *, triggered_by, **hooks):
+        self.resume_infos.append(hooks.pop("resume", None))
         self.rerun_specific_calls.append((platform, list(product_ids)))
         if self._rerun_specific_impl is not None:
             return self._rerun_specific_impl(
@@ -827,7 +838,7 @@ def _start_banner_call(context):
 
 def _is_main_menu(markup) -> bool:
     labels = {b.text for row in markup.keyboard for b in row}
-    return BTN_SELECT_PLATFORM in labels and "✅ بله" not in labels
+    return "🤖 فرایند اتوماتیک" in labels and "✅ بله" not in labels
 
 
 def test_answering_yes_returns_to_the_main_menu():
@@ -2235,6 +2246,8 @@ def _check_context(
 ):
     if products is None:
         products = [_check_product("Widget", *platforms)]
+    # Never write exports / state files into the real ./data folder.
+    settings_overrides.setdefault("data_dir", Path(tempfile.mkdtemp(prefix="fh-test-")))
     service = FakeCheckService(
         available_platforms=platforms,
         product_source=FakeProductSource(products),
@@ -2242,6 +2255,9 @@ def _check_context(
         rerun_specific_impl=rerun_specific_impl,
     )
     context = _context(_settings(**settings_overrides), service, job_manager)
+    # Pressing the check button opens the platform submenu; these tests start
+    # from there and tap "all platforms" (or one platform).
+    context.user_data[handlers._AWAITING_PLATFORM_FOR_KEY] = handlers._MODE_CHECK
     return context, service
 
 
@@ -2260,7 +2276,7 @@ def test_check_button_sends_everything_only_to_the_requesting_chat():
     # Unlike an update run (broadcast to TELEGRAM_CHAT_IDS), a check is a
     # personal lookup: neither the start message nor the report is broadcast.
     context, service = _check_context(telegram_chat_ids="111,222")
-    update = _update(BTN_CHECK_PRICES, chat_id=100)
+    update = _update(BTN_ALL_PLATFORMS, chat_id=100)
 
     _run_menu(update, context)
 
@@ -2274,7 +2290,7 @@ def test_check_report_uses_broadcast_long_message_with_only_the_requesting_chat(
     monkeypatch.setattr(handlers, "broadcast_long_message_with_retry", long_mock)
     context, _ = _check_context(telegram_chat_ids="111,222")
 
-    _run_menu(_update(BTN_CHECK_PRICES, chat_id=100), context)
+    _run_menu(_update(BTN_ALL_PLATFORMS, chat_id=100), context)
 
     long_mock.assert_awaited_once()
     assert long_mock.await_args.kwargs["chat_ids"] == [100]
@@ -2289,7 +2305,7 @@ def test_pressing_check_while_a_check_is_registered_says_it_is_already_running()
     running = job_manager.try_start("digikala", triggered_by="telegram:1")
     running.kind = "check"
     context, service = _check_context(job_manager=job_manager)
-    update = _update(BTN_CHECK_PRICES)
+    update = _update(BTN_ALL_PLATFORMS)
 
     _run_menu(update, context)
 
@@ -2310,8 +2326,8 @@ def test_second_press_during_a_really_running_check_does_not_start_another():
         return _empty_results(selections)
 
     context, service = _check_context(check_impl=blocking_check)
-    first = _update(BTN_CHECK_PRICES)
-    second = _update(BTN_CHECK_PRICES)
+    first = _update(BTN_ALL_PLATFORMS)
+    second = _update(BTN_ALL_PLATFORMS)
 
     async def scenario() -> None:
         try:
@@ -2321,6 +2337,7 @@ def test_second_press_during_a_really_running_check_does_not_start_another():
                     break
                 await asyncio.sleep(0.01)
             assert entered.is_set()
+            context.user_data[handlers._AWAITING_PLATFORM_FOR_KEY] = handlers._MODE_CHECK
             await handlers.menu_message_handler(second, context)
         finally:
             release.set()
@@ -2341,7 +2358,7 @@ def test_platform_with_a_running_update_is_skipped_and_named_in_the_start_messag
     update_job = job_manager.try_start("basalam", triggered_by="telegram:1")  # kind "update"
     context, service = _check_context(platforms=("digikala", "basalam"), job_manager=job_manager)
 
-    _run_menu(_update(BTN_CHECK_PRICES), context)
+    _run_menu(_update(BTN_ALL_PLATFORMS), context)
 
     assert list(service.check_calls[0]) == ["digikala"]  # basalam was NOT checked
     started = _sent_texts(context)[0]
@@ -2358,7 +2375,7 @@ def test_when_every_platform_is_busy_the_all_busy_message_is_sent_and_nothing_ru
     for platform in ("digikala", "basalam"):
         job_manager.try_start(platform, triggered_by="telegram:1")
     context, service = _check_context(platforms=("digikala", "basalam"), job_manager=job_manager)
-    update = _update(BTN_CHECK_PRICES)
+    update = _update(BTN_ALL_PLATFORMS)
 
     _run_menu(update, context)
 
@@ -2376,7 +2393,7 @@ def test_check_releases_every_platform_lock_after_a_normal_finish():
     job_manager = PlatformJobManager()
     context, service = _check_context(platforms=("digikala", "basalam"), job_manager=job_manager)
 
-    _run_menu(_update(BTN_CHECK_PRICES), context)
+    _run_menu(_update(BTN_ALL_PLATFORMS), context)
 
     assert sorted(service.check_calls[0]) == ["basalam", "digikala"]
     assert not job_manager.is_active("digikala")
@@ -2392,7 +2409,7 @@ def test_check_releases_every_platform_lock_after_an_unexpected_error():
         platforms=("digikala", "basalam"), check_impl=exploding_check, job_manager=job_manager
     )
 
-    _run_menu(_update(BTN_CHECK_PRICES, chat_id=100), context)
+    _run_menu(_update(BTN_ALL_PLATFORMS, chat_id=100), context)
 
     assert not job_manager.is_active("digikala")
     assert not job_manager.is_active("basalam")
@@ -2417,7 +2434,7 @@ def test_check_releases_every_platform_lock_after_a_manual_stop():
     )
 
     async def scenario() -> None:
-        await handlers.menu_message_handler(_update(BTN_CHECK_PRICES), context)
+        await handlers.menu_message_handler(_update(BTN_ALL_PLATFORMS), context)
         for _ in range(500):
             if started.is_set():
                 break
@@ -2443,7 +2460,7 @@ def test_check_button_is_routed_to_the_check_handler(monkeypatch):
     check_handler = AsyncMock()
     monkeypatch.setattr(handlers, "_handle_check_prices", check_handler)
     context, _ = _check_context()
-    update = _update(BTN_CHECK_PRICES)
+    update = _update(BTN_ALL_PLATFORMS)
 
     _run(handlers.menu_message_handler(update, context))
 
@@ -2467,7 +2484,7 @@ def test_check_with_nothing_checkable_replies_that_there_is_nothing_to_check():
     ]
     job_manager = PlatformJobManager()
     context, service = _check_context(products=products, job_manager=job_manager)
-    update = _update(BTN_CHECK_PRICES)
+    update = _update(BTN_ALL_PLATFORMS)
 
     _run_menu(update, context)
 
@@ -2476,7 +2493,8 @@ def test_check_with_nothing_checkable_replies_that_there_is_nothing_to_check():
     assert "هیچ کالایی برای بررسی" in args[0]
     assert service.check_calls == []
     context.bot.send_message.assert_not_awaited()
-    assert not job_manager.is_active("digikala")  # no lock was ever taken
+    assert not job_manager.is_active("digikala")  # no lock was ever taken
+
 
 # -- Applying the price change after a check ("تغییر نکرده" -> بله/خیر) ---------------
 
@@ -2523,7 +2541,7 @@ def test_check_with_unchanged_products_asks_whether_to_apply_the_change_and_chan
         check_impl=_mismatch_check_impl({"digikala": ["Widget A"]}),
     )
 
-    _run_menu(_update(BTN_CHECK_PRICES, chat_id=100), context)
+    _run_menu(_update(BTN_ALL_PLATFORMS, chat_id=100), context)
 
     question = _sent_texts(context)[-1]
     assert "آیا می‌خواهید تغییر قیمت را روی این کالاها اعمال کنم؟" in question
@@ -2547,7 +2565,7 @@ def test_answering_yes_applies_the_change_only_to_the_unchanged_products():
         check_impl=_mismatch_check_impl({"digikala": ["Widget A"]}),
         rerun_specific_impl=rerun,
     )
-    _run_menu(_update(BTN_CHECK_PRICES, chat_id=100), context)
+    _run_menu(_update(BTN_ALL_PLATFORMS, chat_id=100), context)
 
     _run_menu(_update(BTN_CONFIRM_YES, chat_id=100), context)
 
@@ -2565,7 +2583,7 @@ def test_answering_no_changes_no_price():
         products=_two_widgets("digikala"),
         check_impl=_mismatch_check_impl({"digikala": ["Widget A"]}),
     )
-    _run_menu(_update(BTN_CHECK_PRICES, chat_id=100), context)
+    _run_menu(_update(BTN_ALL_PLATFORMS, chat_id=100), context)
     no_update = _update(BTN_CONFIRM_NO, chat_id=100)
 
     _run_menu(no_update, context)
@@ -2580,7 +2598,7 @@ def test_answering_no_changes_no_price():
 def test_no_question_when_every_checked_product_matches():
     context, service = _check_context(products=_two_widgets("digikala"))  # default: all MATCH
 
-    _run_menu(_update(BTN_CHECK_PRICES, chat_id=100), context)
+    _run_menu(_update(BTN_ALL_PLATFORMS, chat_id=100), context)
 
     assert not any("آیا می‌خواهید تغییر قیمت" in t for t in _sent_texts(context))
     assert "pending_confirmation" not in context.user_data
@@ -2592,7 +2610,7 @@ def test_products_whose_price_could_not_be_read_are_not_offered_for_a_change():
         check_impl=_mismatch_check_impl({}, errors={"digikala": ["Widget A", "Widget B"]}),
     )
 
-    _run_menu(_update(BTN_CHECK_PRICES, chat_id=100), context)
+    _run_menu(_update(BTN_ALL_PLATFORMS, chat_id=100), context)
 
     assert not any("آیا می‌خواهید تغییر قیمت" in t for t in _sent_texts(context))
     assert "pending_confirmation" not in context.user_data
@@ -2608,7 +2626,7 @@ def test_a_stopped_check_does_not_offer_a_price_change():
 
     context, _ = _check_context(products=_two_widgets("digikala"), check_impl=cancelled_check)
 
-    _run_menu(_update(BTN_CHECK_PRICES, chat_id=100), context)
+    _run_menu(_update(BTN_ALL_PLATFORMS, chat_id=100), context)
 
     assert not any("آیا می‌خواهید تغییر قیمت" in t for t in _sent_texts(context))
     assert "pending_confirmation" not in context.user_data
@@ -2620,7 +2638,7 @@ def test_apply_runs_each_platform_with_its_own_unchanged_products():
         products=_two_widgets("digikala", "basalam"),
         check_impl=_mismatch_check_impl({"digikala": ["Widget A"], "basalam": ["Widget B"]}),
     )
-    _run_menu(_update(BTN_CHECK_PRICES, chat_id=100), context)
+    _run_menu(_update(BTN_ALL_PLATFORMS, chat_id=100), context)
 
     _run_menu(_update(BTN_CONFIRM_YES, chat_id=100), context)
 
@@ -2638,7 +2656,7 @@ def test_apply_skips_a_platform_that_became_busy_and_says_so():
         check_impl=_mismatch_check_impl({"digikala": ["Widget A"], "basalam": ["Widget B"]}),
         job_manager=job_manager,
     )
-    _run_menu(_update(BTN_CHECK_PRICES, chat_id=100), context)
+    _run_menu(_update(BTN_ALL_PLATFORMS, chat_id=100), context)
     busy_job = job_manager.try_start("basalam", triggered_by="telegram:2")  # another run starts meanwhile
 
     _run_menu(_update(BTN_CONFIRM_YES, chat_id=100), context)
@@ -2646,3 +2664,838 @@ def test_apply_skips_a_platform_that_became_busy_and_says_so():
     assert service.rerun_specific_calls == [("digikala", ["Widget A"])]
     assert any("تغییر قیمت روی آن‌ها شروع نشد" in t for t in _sent_texts(context))
     assert job_manager.current("basalam") is busy_job  # the other run is untouched
+
+
+# -- the check button asks which platform first -------------------------------------
+
+
+def test_check_button_opens_the_platform_menu_and_does_not_start_a_check():
+    context, service = _check_context(platforms=("digikala", "basalam"))
+    context.user_data.clear()
+    update = _update(BTN_CHECK_PRICES)
+
+    _run_menu(update, context)
+
+    assert service.check_calls == []
+    assert context.user_data[handlers._AWAITING_PLATFORM_FOR_KEY] == handlers._MODE_CHECK
+    args, kwargs = update.message.reply_text.call_args
+    assert "چک قیمت کدام پلتفرم" in args[0]
+    labels = {b.text for row in kwargs["reply_markup"].keyboard for b in row}
+    assert BTN_ALL_PLATFORMS in labels
+
+
+def test_choosing_one_platform_checks_only_that_platform():
+    context, service = _check_context(platforms=("digikala", "basalam"))
+
+    _run_menu(_update(platform_button_label("basalam")), context)
+
+    assert [list(c) for c in service.check_calls] == [["basalam"]]
+    assert handlers._AWAITING_PLATFORM_FOR_KEY not in context.user_data
+
+
+def test_a_busy_platform_does_not_block_checking_another_one():
+    job_manager = PlatformJobManager()
+    running = job_manager.try_start("digikala", triggered_by="telegram:1")
+    running.kind = "check"
+    context, service = _check_context(platforms=("digikala", "basalam"), job_manager=job_manager)
+
+    _run_menu(_update(platform_button_label("basalam")), context)
+
+    assert [list(c) for c in service.check_calls] == [["basalam"]]
+
+
+# -- continuing runs that a restart cut off ---------------------------------------
+
+
+class _QueueRepo:
+    def __init__(self, queues):
+        self.queues = queues
+        self.closed: list[int] = []
+
+    def list_open_queues(self):
+        return list(self.queues)
+
+    def queue_close(self, queue_id):
+        self.closed.append(queue_id)
+
+
+def _resume(context) -> None:
+    tasks: list = []
+    context.application.bot = context.bot
+    context.application.create_task = lambda coro: tasks.append(asyncio.ensure_future(coro))
+
+    async def scenario() -> None:
+        await handlers.resume_interrupted_runs(context.application)
+        await asyncio.gather(*tasks)
+
+    _run(scenario())
+
+
+def _queued(**overrides):
+    base = dict(
+        queue_id=5, platform="digikala", triggered_by="telegram:1", chat_id=100,
+        kind="retry", batch_after=[], product_ids=["a", "b"], created_at="2026-12-08T10:00:00",
+    )
+    base.update(overrides)
+    return QueuedRun(**base)
+
+
+def test_a_cut_off_run_continues_with_only_the_products_it_had_not_reached():
+    service = FakeService(("digikala",), state_repository=_QueueRepo([_queued()]))
+    context = _context(_settings(), service)
+
+    _resume(context)
+
+    assert service.rerun_specific_calls == [("digikala", ["a", "b"])]
+    assert service.resume_infos[0].replaces == 5  # the old queue is replaced by the new run's
+    texts = _sent_texts(context)
+    assert any("ادامه‌ی اجرای" in text and "بعد از ریستارت" in text for text in texts)
+    assert all(c.kwargs["chat_id"] == 100 for c in context.bot.send_message.await_args_list)
+    assert not context.application.bot_data["job_manager"].is_active("digikala")
+
+
+def test_a_cut_off_all_platforms_run_goes_on_with_the_platforms_after_it():
+    repo = _QueueRepo([_queued(kind="batch", batch_after=["basalam"])])
+    service = FakeService(("digikala", "basalam"), state_repository=repo)
+    context = _context(_settings(), service)
+
+    _resume(context)
+
+    assert service.rerun_specific_calls == [("digikala", ["a", "b"])]  # the interrupted one: what was left
+    assert service.run_calls == [["basalam"]]  # the next platform: in full
+    assert any("ادامه‌ی اجرای همه‌ی پلتفرم‌ها" in text for text in _sent_texts(context))
+
+
+def test_a_queue_for_an_unknown_platform_is_dropped_not_run():
+    repo = _QueueRepo([_queued(platform="gone")])
+    service = FakeService(("digikala",), state_repository=repo)
+    context = _context(_settings(), service)
+
+    _resume(context)
+
+    assert repo.closed == [5]
+    assert service.rerun_specific_calls == []
+    assert service.run_calls == []
+
+
+def test_nothing_is_resumed_when_no_run_was_cut_off():
+    service = FakeService(("digikala",), state_repository=_QueueRepo([]))
+    context = _context(_settings(), service)
+
+    _resume(context)
+
+    assert service.rerun_specific_calls == [] and service.run_calls == []
+    context.bot.send_message.assert_not_awaited()
+
+
+# -- Stop also stops a reference-price job that is only reading -------------------
+
+
+def test_stop_cancels_a_reference_price_job_that_is_still_only_reading():
+    from faraz_honar.telegram_bot.keyboards import BTN_CONFIRM_YES, BTN_STOP
+
+    context, _ = _check_context()
+    context.user_data.clear()
+
+    async def scenario():
+        task = asyncio.ensure_future(asyncio.sleep(30))
+        job = {"cancellable": True, "cancel_requested": False, "task": task}
+        context.application.bot_data[handlers._REFERENCE_JOBS_KEY] = {"digikala": job}
+        await handlers.menu_message_handler(_update(BTN_STOP), context)
+        await handlers.menu_message_handler(_update(BTN_CONFIRM_YES), context)
+        await asyncio.sleep(0)
+        return task, job
+
+    task, job = _run(scenario())
+
+    assert task.cancelled()
+    assert job["cancel_requested"] is True
+
+
+def test_stop_does_not_cut_a_reference_price_job_that_is_filing_tickets():
+    from faraz_honar.telegram_bot.keyboards import BTN_CONFIRM_YES, BTN_STOP
+
+    context, _ = _check_context()
+    context.user_data.clear()
+
+    async def scenario():
+        task = asyncio.ensure_future(asyncio.sleep(0.05))
+        job = {"cancellable": False, "cancel_requested": False, "task": task}
+        context.application.bot_data[handlers._REFERENCE_JOBS_KEY] = {"digikala": job}
+        await handlers.menu_message_handler(_update(BTN_STOP), context)
+        await handlers.menu_message_handler(_update(BTN_CONFIRM_YES), context)
+        await task
+        return task, job
+
+    task, job = _run(scenario())
+
+    assert not task.cancelled()  # it ran to the end of the filing step
+    assert job["cancel_requested"] is True  # but no repricing run will follow
+
+
+def test_hourly_recheck_can_be_stopped_with_the_stop_button():
+    service = FakeService(("digikala",))
+    context = _context(_settings(), service)
+
+    _run(handlers.hourly_recheck_job(context))
+
+    assert service.recheck_calls == [["digikala"]]
+    assert callable(service.recheck_hooks[0]["should_cancel"])
+
+
+# -- Automatic process ("🤖 فرایند اتوماتیک") -------------------------------------------
+
+
+def _auto_check_impl(mismatch_names: set[str]):
+    """First call reports `mismatch_names` as different; later calls say all match."""
+    calls = {"n": 0}
+
+    def impl(selections, *, on_product_start=None, on_entry=None, should_cancel=None):
+        calls["n"] += 1
+        results = {}
+        for platform, selection in selections.items():
+            result = PlatformCheckResult(platform=platform, planned=len(selection.products))
+            for product in selection.products:
+                differs = calls["n"] == 1 and product.name in mismatch_names
+                entry = PriceCheckEntry(
+                    product=product,
+                    platform=platform,
+                    status=CheckStatus.MISMATCH if differs else CheckStatus.MATCH,
+                    current_price=900_000 if differs else product.target_price,
+                    expected_price=product.target_price,
+                    target_price=product.target_price,
+                )
+                result.entries.append(entry)
+                if on_entry is not None:
+                    on_entry(entry)
+            results[platform] = result
+        return results
+
+    return impl
+
+
+def test_auto_section_shows_platform_buttons_status_and_stop():
+    from faraz_honar.telegram_bot.keyboards import BTN_AUTO_STATUS, BTN_SECTION_AUTO
+
+    context, _ = _check_context(platforms=("digikala", "snappshop_tehran"))
+    update = _update(BTN_SECTION_AUTO)
+
+    _run_menu(update, context)
+
+    _, kwargs = update.message.reply_text.call_args
+    labels = {b.text for row in kwargs["reply_markup"].keyboard for b in row}
+    assert {BTN_AUTO_STATUS, BTN_STOP, "🔙 بازگشت", BTN_ALL_PLATFORMS} <= labels
+    assert platform_button_label("digikala") in labels
+    assert context.user_data[handlers._AWAITING_PLATFORM_FOR_KEY] == handlers._MODE_AUTO
+
+
+def test_manual_section_opens_the_manual_keyboard():
+    from faraz_honar.telegram_bot.keyboards import BTN_SECTION_MANUAL
+
+    context, _ = _check_context()
+    update = _update(BTN_SECTION_MANUAL)
+
+    _run_menu(update, context)
+
+    _, kwargs = update.message.reply_text.call_args
+    labels = {b.text for row in kwargs["reply_markup"].keyboard for b in row}
+    assert "📝 مرجع کالاهای سقف‌خورده" in labels and BTN_CHECK_PRICES in labels
+
+
+def test_auto_run_checks_updates_mismatches_rechecks_and_reports():
+    context, service = _check_context(
+        platforms=("snappshop_tehran",),
+        products=[_check_product("A", "snappshop_tehran"), _check_product("B", "snappshop_tehran")],
+        check_impl=_auto_check_impl({"B"}),
+    )
+    context.user_data[handlers._AWAITING_PLATFORM_FOR_KEY] = handlers._MODE_AUTO
+
+    _run_menu(_update(platform_button_label("snappshop_tehran")), context)
+
+    assert len(service.check_calls) == 2  # first check + final recheck
+    assert service.rerun_specific_calls == [("snappshop_tehran", ["B"])]
+    texts = "\n".join(_sent_texts(context))
+    assert "گزارش نهایی فرایند اتوماتیک" in texts
+    assert "2 از 2 کالا مطابق شیت" in texts
+    assert context.bot.send_document.await_count == 2  # after the first check + the final report
+    assert auto_process.active_runs(context) == {}
+
+
+def test_auto_run_without_mismatches_skips_the_update_stage():
+    context, service = _check_context(platforms=("snappshop_tehran",))
+    context.user_data[handlers._AWAITING_PLATFORM_FOR_KEY] = handlers._MODE_AUTO
+
+    _run_menu(_update(platform_button_label("snappshop_tehran")), context)
+
+    assert service.rerun_specific_calls == []
+    assert "همه‌ی کالاها با شیت یکی هستند" in "\n".join(_sent_texts(context))
+
+
+def test_auto_run_refuses_a_second_start_for_the_same_platform():
+    context, _ = _check_context(platforms=("snappshop_tehran",))
+    context.user_data[handlers._AWAITING_PLATFORM_FOR_KEY] = handlers._MODE_AUTO
+    run = auto_process.new_run("snappshop_tehran", "x", 1)
+    auto_process.active_runs(context)["snappshop_tehran"] = run
+    update = _update(platform_button_label("snappshop_tehran"))
+
+    _run_menu(update, context)
+
+    assert "در حال اجراست" in update.message.reply_text.await_args_list[0].args[0]
+
+
+def test_auto_status_button_describes_a_running_run_and_the_last_one():
+    from faraz_honar.telegram_bot.keyboards import BTN_AUTO_STATUS
+
+    context, _ = _check_context()
+    update = _update(BTN_AUTO_STATUS)
+    _run_menu(update, context)
+    assert "هنوز فرایند اتوماتیکی اجرا نشده" in update.message.reply_text.call_args.args[0]
+
+    run = auto_process.new_run("digikala", "🔴 Digikala", 1)
+    run.stage(auto_process.STAGE_CHECK).status = "done"
+    run.stage(auto_process.STAGE_UPDATE).status = "run"
+    auto_process.active_runs(context)["digikala"] = run
+    update = _update(BTN_AUTO_STATUS)
+    _run_menu(update, context)
+    text = update.message.reply_text.call_args.args[0]
+    assert "✅ 1) چک قیمت" in text and "⏳ 2) تغییر قیمت" in text
+
+
+def test_stop_flags_the_automatic_run_even_between_stages():
+    context, _ = _check_context()
+    run = auto_process.new_run("digikala", "x", 1)
+    auto_process.active_runs(context)["digikala"] = run
+
+    _run_menu(_update(BTN_STOP), context)
+    _run_menu(_update("✅ بله"), context)
+
+    assert run.cancel_requested is True
+
+
+def test_auto_run_stopped_during_the_check_sends_a_stopped_report():
+    context, service = _check_context(platforms=("snappshop_tehran",))
+    context.user_data[handlers._AWAITING_PLATFORM_FOR_KEY] = handlers._MODE_AUTO
+
+    def stopping_check(selections, *, on_product_start=None, on_entry=None, should_cancel=None):
+        auto_process.request_stop_all(context)
+        return {
+            p: PlatformCheckResult(platform=p, planned=len(s.products), cancelled=True)
+            for p, s in selections.items()
+        }
+
+    service._check_impl = stopping_check
+    _run_menu(_update(platform_button_label("snappshop_tehran")), context)
+
+    assert "فرایند اتوماتیک متوقف شد" in "\n".join(_sent_texts(context))
+    assert service.rerun_specific_calls == []
+
+
+def test_digikala_auto_run_has_a_ticket_stage_others_do_not():
+    assert [s.key for s in auto_process.new_run("digikala", "x", 1).stages] == [
+        "check", "update", "tickets", "recheck",
+    ]
+    assert [s.key for s in auto_process.new_run("snappshop_tehran", "x", 1).stages] == [
+        "check", "update", "recheck",
+    ]
+
+
+def test_workbook_lists_mismatches_and_ticket_states(tmp_path):
+    from openpyxl import load_workbook
+
+    run = auto_process.new_run("digikala", "x", 1)
+    run.first_mismatches = [{"name": "N1", "ref": "DKP-1", "sheet": 100, "platform": 90, "note": ""}]
+    run.pending = [{"id": "a", "name": "P1", "ref": "DKP-2"}]
+    run.rejected = [{"id": "b", "name": "R1", "ref": "DKP-3", "reason": "دلیل"}]
+
+    path = auto_process.build_workbook(run, tmp_path / "w.xlsx")
+
+    wb = load_workbook(path)
+    assert wb.sheetnames == ["مغایرت‌های چک اولیه", "مغایرت‌های باقی‌مانده", "وضعیت تیکت‌ها"]
+    tickets = [[c.value for c in row] for row in wb["وضعیت تیکت‌ها"].iter_rows(min_row=2)]
+    assert tickets[0][0] == "P1" and tickets[1][3] == "دلیل"
+
+
+def test_digikala_auto_run_files_tickets_and_lists_waiting_and_rejected(monkeypatch):
+    from faraz_honar.update import reference_price_flow as flow
+
+    context, service = _check_context(
+        platforms=("digikala",),
+        products=[_check_product("A", "digikala"), _check_product("B", "digikala")],
+        check_impl=_auto_check_impl({"A", "B"}),
+    )
+    service.state_repository.list_capped_products = lambda platform: ["capped"]
+    cand_a = flow.Candidate("A", "کالای A", "v1", 111, 1_100_000)
+    cand_b = flow.Candidate("B", "کالای B", "v2", 222, 1_100_000)
+    plan = flow.Plan(needs_ticket=[
+        flow.PlannedChange(cand_a, 1, 1, 1), flow.PlannedChange(cand_b, 1, 1, 1),
+    ])
+    monkeypatch.setattr(
+        handlers, "_prepare_reference_plan",
+        lambda service_, platform, data_dir=None: ([cand_a, cand_b], [], plan, 2, {}),
+    )
+    seen = {}
+
+    async def fake_job(ctx, chat_id, platform, changes, user_id, **kwargs):
+        seen.update(kwargs, changes=list(changes))
+        kwargs["result_sink"]["result"] = flow.FlowResult(
+            ticket_ids=[7], pending=[cand_a], rejected=[(cand_b, "افزایش قیمت در ۳ روز اخیر")],
+            retry_product_ids=[],
+        )
+
+    monkeypatch.setattr(handlers, "_run_reference_job", fake_job)
+    context.user_data[handlers._AWAITING_PLATFORM_FOR_KEY] = handlers._MODE_AUTO
+
+    _run_menu(_update(platform_button_label("digikala")), context)
+
+    assert seen["wait_seconds"] == 600.0 and seen["reprice"] is True and len(seen["changes"]) == 2
+    final = [t for t in _sent_texts(context) if "گزارش نهایی فرایند اتوماتیک" in t][0]
+    assert "منتظر تأیید دیجی‌کالا (1)" in final and "کالای A" in final
+    assert "ردشده توسط دیجی‌کالا (1)" in final and "افزایش قیمت در ۳ روز اخیر" in final
+
+
+@pytest.fixture(autouse=True)
+def _isolated_auto_state(tmp_path, monkeypatch):
+    """The automatic process keeps a state file in the data dir; never in the real one."""
+    from faraz_honar.update import auto_state_store
+
+    monkeypatch.setattr(auto_state_store, "_path", lambda data_dir: tmp_path / "auto_state_test.json")
+    monkeypatch.setattr(auto_process, "LOCK_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(auto_process, "LOCK_WAIT_SECONDS", 0.05)
+    return tmp_path
+
+
+def _attach_task_runner(context):
+    """application.create_task like python-telegram-bot's, remembering the tasks."""
+    tasks = []
+
+    def create_task(coro):
+        task = asyncio.get_event_loop().create_task(coro)
+        tasks.append(task)
+        return task
+
+    context.application.create_task = create_task
+    context.application.bot = context.bot
+    return tasks
+
+
+def _saved_state(platform="snappshop_tehran", **stages):
+    state = {
+        "saved_at": time.time(),
+        "platform": platform, "chat_id": 100, "user_id": 1, "triggered_by": "telegram:1", "after": [],
+        "stages": [["check", "todo", ""], ["update", "todo", ""], ["recheck", "todo", ""]],
+        "first_ids": [], "first_mismatches": [], "final_mismatches": [], "pending": [], "rejected": [],
+        "counts": {},
+    }
+    for stage in state["stages"]:
+        if stage[0] in stages:
+            stage[1] = stages[stage[0]]
+    return state
+
+
+def test_a_restart_continues_the_process_from_the_interrupted_stage():
+    from faraz_honar.update import auto_state_store as store
+
+    context, service = _check_context(
+        platforms=("snappshop_tehran",),
+        products=[_check_product("A", "snappshop_tehran"), _check_product("B", "snappshop_tehran")],
+    )
+    state = _saved_state(check="done")  # the first check was finished before the crash
+    state["first_ids"] = ["B"]
+    state["counts"] = {"checked": 2, "first_mismatch": 1}
+    store.save(context.application.bot_data["settings"].data_dir, state)
+
+    async def scenario():
+        tasks = _attach_task_runner(context)
+        await auto_process.resume_auto_process(context.application)
+        await asyncio.gather(*tasks)
+
+    _run(scenario())
+
+    assert service.rerun_specific_calls == [("snappshop_tehran", ["B"])]  # update stage, not a new check
+    assert len(service.check_calls) == 1  # only the final recheck ran
+    texts = "\n".join(_sent_texts(context))
+    assert "بعد از ریستارت ربات از مرحله‌ی 2 ادامه پیدا می‌کند" in texts
+    assert "گزارش نهایی فرایند اتوماتیک" in texts
+    assert store.load(context.application.bot_data["settings"].data_dir) is None  # finished: nothing to resume
+
+
+def test_restart_with_no_saved_process_does_nothing():
+    context, service = _check_context(platforms=("snappshop_tehran",))
+
+    async def scenario():
+        tasks = _attach_task_runner(context)
+        await auto_process.resume_auto_process(context.application)
+        assert tasks == []
+
+    _run(scenario())
+    assert service.check_calls == []
+
+
+def test_restart_resumes_the_queued_platforms_behind_the_interrupted_one():
+    from faraz_honar.update import auto_state_store as store
+
+    context, service = _check_context(
+        platforms=("snappshop_tehran", "basalam"),
+        products=[_check_product("A", "snappshop_tehran", "basalam")],
+    )
+    state = _saved_state(check="done", update="skip", recheck="todo")
+    state["after"] = ["basalam"]
+    store.save(context.application.bot_data["settings"].data_dir, state)
+
+    async def scenario():
+        tasks = _attach_task_runner(context)
+        await auto_process.resume_auto_process(context.application)
+        await asyncio.gather(*tasks)
+
+    _run(scenario())
+
+    assert [list(c) for c in service.check_calls] == [
+        ["snappshop_tehran"], ["basalam"], ["basalam"],
+    ]  # recheck of the resumed one, then check + recheck of the queued one
+    finals = [t for t in _sent_texts(context) if "گزارش نهایی فرایند اتوماتیک" in t]
+    assert len(finals) == 2
+
+
+def test_the_state_file_is_kept_while_running_and_removed_at_the_end():
+    from faraz_honar.update import auto_state_store as store
+
+    context, service = _check_context(platforms=("snappshop_tehran",))
+    data_dir = context.application.bot_data["settings"].data_dir
+    seen = []
+
+    def check_impl(selections, **hooks):
+        seen.append(store.load(data_dir))  # the file exists while the check is running
+        return _empty_results(selections)
+
+    service._check_impl = check_impl
+    context.user_data[handlers._AWAITING_PLATFORM_FOR_KEY] = handlers._MODE_AUTO
+    _run_menu(_update(platform_button_label("snappshop_tehran")), context)
+
+    assert seen and seen[0]["platform"] == "snappshop_tehran"
+    assert store.load(data_dir) is None
+
+
+def test_stopping_removes_the_state_so_a_restart_does_not_resume_it():
+    from faraz_honar.update import auto_state_store as store
+
+    context, service = _check_context(platforms=("snappshop_tehran",))
+    data_dir = context.application.bot_data["settings"].data_dir
+
+    def stopping_check(selections, **hooks):
+        auto_process.request_stop_all(context)
+        return {p: PlatformCheckResult(platform=p, cancelled=True) for p in selections}
+
+    service._check_impl = stopping_check
+    context.user_data[handlers._AWAITING_PLATFORM_FOR_KEY] = handlers._MODE_AUTO
+    _run_menu(_update(platform_button_label("snappshop_tehran")), context)
+
+    assert store.load(data_dir) is None
+
+
+def test_a_cancelled_task_leaves_the_state_for_the_next_start():
+    """A bot shutdown cancels running tasks; that must NOT count as 'finished'."""
+    from faraz_honar.update import auto_state_store as store
+
+    context, service = _check_context(platforms=("snappshop_tehran",))
+    data_dir = context.application.bot_data["settings"].data_dir
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocking_check(selections, **hooks):
+        entered.set()
+        release.wait(timeout=5)
+        return _empty_results(selections)
+
+    service._check_impl = blocking_check
+
+    async def scenario():
+        run = auto_process.new_run("snappshop_tehran", "x", 100, user_id=1)
+        auto_process.active_runs(context)["snappshop_tehran"] = run
+        task = asyncio.get_event_loop().create_task(auto_process.run_pipeline(context, run))
+        for _ in range(500):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        task.cancel()
+        release.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    _run(scenario())
+
+    saved = store.load(data_dir)
+    assert saved is not None and saved["platform"] == "snappshop_tehran"
+
+
+def test_a_price_run_cut_off_in_an_automatic_process_is_not_resumed_twice():
+    from faraz_honar.update import auto_state_store as store
+
+    context, _ = _check_context(platforms=("snappshop_tehran",))
+    store.save(
+        context.application.bot_data["settings"].data_dir,
+        _saved_state(check="done", update="run"),
+    )
+    owned = QueuedRun(1, "snappshop_tehran", "telegram:1", 100, "apply_checked", [], ["B"], "t")
+    other = QueuedRun(2, "snappshop_tehran", "telegram:1", 100, "run", [], ["B"], "t")
+
+    assert auto_process.owns_queue(context.application, owned) is True
+    assert auto_process.owns_queue(context.application, other) is False
+
+
+def test_the_automatic_process_waits_for_a_busy_platform_then_gives_up_clearly():
+    job_manager = PlatformJobManager()
+    job_manager.try_start("snappshop_tehran", triggered_by="manual")  # someone else holds it
+    context, service = _check_context(platforms=("snappshop_tehran",), job_manager=job_manager)
+    context.user_data[handlers._AWAITING_PLATFORM_FOR_KEY] = handlers._MODE_AUTO
+
+    _run_menu(_update(platform_button_label("snappshop_tehran")), context)
+
+    assert service.check_calls == []
+    assert "بیش از 10 دقیقه توسط اجرای دیگری اشغال بود" in "\n".join(_sent_texts(context))
+
+
+def test_earlier_tickets_are_read_first_and_waiting_products_get_no_second_ticket(monkeypatch, tmp_path):
+    from faraz_honar.update import reference_price_flow as flow
+    from faraz_honar.update import reference_ticket_store as ticket_store
+
+    context, service = _check_context(
+        platforms=("digikala",),
+        products=[_check_product("A", "digikala"), _check_product("B", "digikala")],
+        check_impl=_auto_check_impl({"A", "B"}),
+        data_dir=tmp_path,
+    )
+    data_dir = context.application.bot_data["settings"].data_dir
+    ticket_store.save(data_dir, "digikala", [555])
+    service.state_repository.list_capped_products = lambda platform: ["capped"]
+    cand_a = flow.Candidate("A", "کالای A", "v1", 111, 1_100_000)
+    cand_b = flow.Candidate("B", "کالای B", "v2", 222, 1_100_000)
+    plan = flow.Plan(needs_ticket=[flow.PlannedChange(cand_a, 1, 1, 1), flow.PlannedChange(cand_b, 1, 1, 1)])
+    monkeypatch.setattr(
+        handlers, "_prepare_reference_plan",
+        lambda service_, platform, data_dir=None: ([cand_a, cand_b], [], plan, 2, {}),
+    )
+    calls = []
+
+    async def fake_job(ctx, chat_id, platform, changes, user_id, **kwargs):
+        calls.append((kwargs.get("check_tickets", False), [c.candidate.internal_id for c in changes]))
+        if kwargs.get("check_tickets"):  # ticket 555: product A is still waiting
+            kwargs["result_sink"]["result"] = flow.FlowResult(ticket_ids=[555], pending=[cand_a])
+        else:
+            kwargs["result_sink"]["result"] = flow.FlowResult(ticket_ids=[556], retry_product_ids=["B"])
+
+    monkeypatch.setattr(handlers, "_run_reference_job", fake_job)
+    context.user_data[handlers._AWAITING_PLATFORM_FOR_KEY] = handlers._MODE_AUTO
+
+    _run_menu(_update(platform_button_label("digikala")), context)
+
+    assert calls == [(True, []), (False, ["B"])]  # read old tickets, then file ONLY for B
+    final = [t for t in _sent_texts(context) if "گزارش نهایی فرایند اتوماتیک" in t][0]
+    assert "منتظر تأیید دیجی‌کالا (1)" in final and "کالای A" in final
+
+
+def test_if_the_earlier_tickets_cannot_be_read_no_new_ticket_is_filed(monkeypatch, tmp_path):
+    from faraz_honar.update import reference_ticket_store as ticket_store
+
+    context, service = _check_context(
+        platforms=("digikala",), check_impl=_auto_check_impl({"Widget"}), data_dir=tmp_path
+    )
+    ticket_store.save(context.application.bot_data["settings"].data_dir, "digikala", [555])
+    service.state_repository.list_capped_products = lambda platform: ["capped"]
+    calls = []
+
+    async def failing_job(ctx, chat_id, platform, changes, user_id, **kwargs):
+        calls.append(kwargs.get("check_tickets", False))  # login failed: no result stored
+
+    monkeypatch.setattr(handlers, "_run_reference_job", failing_job)
+    context.user_data[handlers._AWAITING_PLATFORM_FOR_KEY] = handlers._MODE_AUTO
+
+    _run_menu(_update(platform_button_label("digikala")), context)
+
+    assert calls == [True]  # only the read of the old tickets was tried
+
+
+def test_tickets_are_remembered_the_moment_they_are_filed():
+    from faraz_honar.update import reference_price_flow as flow
+
+    class Client:
+        def create_ticket(self, requests_):
+            return 901
+
+        def wait_for_result(self, ticket_id, **kwargs):
+            raise RuntimeError("the bot died during the wait")
+
+    cand = flow.Candidate("A", "A", "v", 5, 1)
+    remembered = []
+    with pytest.raises(RuntimeError):
+        flow.execute(
+            [flow.PlannedChange(cand, 1, 1, 1)], Client(), on_ticket_created=remembered.append
+        )
+    assert remembered == [901]
+
+
+def test_a_stale_state_file_is_dropped_instead_of_resumed():
+    from faraz_honar.update import auto_state_store as store
+
+    context, service = _check_context(platforms=("snappshop_tehran",))
+    state = _saved_state(check="done")
+    state["saved_at"] = time.time() - 13 * 3600
+    store.save(context.application.bot_data["settings"].data_dir, state)
+    context.application.bot = context.bot
+
+    async def scenario():
+        tasks = _attach_task_runner(context)
+        await auto_process.resume_auto_process(context.application)
+        assert tasks == []
+
+    _run(scenario())
+
+    assert service.check_calls == []
+    assert store.load(context.application.bot_data["settings"].data_dir) is None
+    assert any("قدیمی بود" in t for t in _sent_texts(context))
+
+
+@pytest.fixture(autouse=True)
+def _panel_login_stub(monkeypatch):
+    """No real browser: the up-front panel login succeeds unless a test says otherwise."""
+    calls = []
+
+    async def ensure(context, chat_id, platform):
+        calls.append(platform)
+        return True
+
+    monkeypatch.setattr(handlers, "_ensure_panel_login", ensure)
+    return calls
+
+
+def test_digikala_asks_for_the_panel_login_before_the_first_check(monkeypatch):
+    order = []
+
+    async def ensure(context, chat_id, platform):
+        order.append("login")
+        return True
+
+    monkeypatch.setattr(handlers, "_ensure_panel_login", ensure)
+    context, service = _check_context(platforms=("digikala",))
+    service.state_repository.list_capped_products = lambda platform: []
+
+    def check_impl(selections, **hooks):
+        order.append("check")
+        return _empty_results(selections)
+
+    service._check_impl = check_impl
+    context.user_data[handlers._AWAITING_PLATFORM_FOR_KEY] = handlers._MODE_AUTO
+
+    _run_menu(_update(platform_button_label("digikala")), context)
+
+    assert order[:2] == ["login", "check"]
+
+
+def test_other_platforms_do_not_need_the_panel_login(_panel_login_stub):
+    context, _ = _check_context(platforms=("snappshop_tehran",))
+    context.user_data[handlers._AWAITING_PLATFORM_FOR_KEY] = handlers._MODE_AUTO
+
+    _run_menu(_update(platform_button_label("snappshop_tehran")), context)
+
+    assert _panel_login_stub == []
+
+
+def test_a_failed_panel_login_skips_only_the_ticket_stage(monkeypatch):
+    async def ensure(context, chat_id, platform):
+        return False
+
+    async def must_not_run(*args, **kwargs):
+        raise AssertionError("no ticket may be filed without a panel login")
+
+    monkeypatch.setattr(handlers, "_ensure_panel_login", ensure)
+    monkeypatch.setattr(handlers, "_run_reference_job", must_not_run)
+    context, service = _check_context(platforms=("digikala",), check_impl=_auto_check_impl({"Widget"}))
+    service.state_repository.list_capped_products = lambda platform: ["capped"]
+    context.user_data[handlers._AWAITING_PLATFORM_FOR_KEY] = handlers._MODE_AUTO
+
+    _run_menu(_update(platform_button_label("digikala")), context)
+
+    assert service.rerun_specific_calls == [("digikala", ["Widget"])]  # the price update still ran
+    assert len(service.check_calls) == 2  # and the final recheck too
+    assert "گزارش نهایی فرایند اتوماتیک" in "\n".join(_sent_texts(context))
+
+
+def test_stop_during_the_panel_login_ends_the_process(monkeypatch):
+    async def ensure(context, chat_id, platform):
+        auto_process.request_stop_all(context)
+        return False
+
+    monkeypatch.setattr(handlers, "_ensure_panel_login", ensure)
+    context, service = _check_context(platforms=("digikala",))
+    context.user_data[handlers._AWAITING_PLATFORM_FOR_KEY] = handlers._MODE_AUTO
+
+    _run_menu(_update(platform_button_label("digikala")), context)
+
+    assert service.check_calls == []
+    assert "فرایند اتوماتیک متوقف شد" in "\n".join(_sent_texts(context))
+
+
+_REAL_ENSURE_PANEL_LOGIN = handlers._ensure_panel_login
+
+
+class _FakePanelSession:
+    def __init__(self, logged_in: bool, login_error: Exception | None = None):
+        self._logged_in = logged_in
+        self._login_error = login_error
+        self.login_calls = 0
+        self.closed = False
+
+    def is_logged_in(self) -> bool:
+        return self._logged_in
+
+    def login_with_otp(self, phone, get_code, on_step):
+        self.login_calls += 1
+        if self._login_error is not None:
+            raise self._login_error
+        self._logged_in = True
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _ensure_login(session, **settings):
+    context, _ = _check_context(platforms=("digikala2",), **settings)
+    context.application.bot_data["panel_session_factory"] = lambda platform: session
+    ok = _run(_REAL_ENSURE_PANEL_LOGIN(context, 100, "digikala2"))
+    return ok, context
+
+
+def test_ensure_panel_login_does_nothing_when_already_logged_in():
+    session = _FakePanelSession(logged_in=True)
+
+    ok, context = _ensure_login(session)
+
+    assert ok is True and session.login_calls == 0 and session.closed is True
+    assert context.bot.send_message.await_count == 0
+    assert handlers._reference_jobs(context) == {}
+
+
+def test_ensure_panel_login_logs_in_when_needed_and_says_so():
+    session = _FakePanelSession(logged_in=False)
+
+    ok, context = _ensure_login(session, digikala_panel_phone_fast="09120000000")
+
+    assert ok is True and session.login_calls == 1
+    assert any("ورود به پنل دیجی‌کالا" in t and "انجام شد" in t for t in _sent_texts(context))
+
+
+def test_ensure_panel_login_reports_a_missing_phone_number():
+    session = _FakePanelSession(logged_in=False)
+
+    ok, context = _ensure_login(session)
+
+    assert ok is False and session.login_calls == 0
+    assert handlers._reference_jobs(context) == {}
+
+
+def test_ensure_panel_login_survives_an_unexpected_browser_error():
+    session = _FakePanelSession(logged_in=False, login_error=TimeoutError("Page.goto: Timeout 60000ms exceeded"))
+
+    ok, context = _ensure_login(session, digikala_panel_phone_fast="09120000000")
+
+    assert ok is False
+    assert any("با خطا روبه‌رو شد" in t for t in _sent_texts(context))

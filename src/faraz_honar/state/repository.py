@@ -6,6 +6,7 @@ section 8), and for retry/error history.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,6 +29,20 @@ class ProductStateRow:
     retry_count: int
     last_error: str | None
     updated_at: str
+
+
+@dataclass
+class QueuedRun:
+    """A run that was cut off: the products it had not processed yet."""
+
+    queue_id: int
+    platform: str
+    triggered_by: str
+    chat_id: int | None
+    kind: str  # "run" | "retry" | "apply_checked" | "batch"
+    batch_after: list[str]
+    product_ids: list[str]
+    created_at: str
 
 
 @dataclass
@@ -274,6 +289,77 @@ class StateRepository:
                 "DELETE FROM sqlite_sequence WHERE name IN ('update_runs', 'run_product_results')"
             )
 
+    # -- Run queue (resume after a restart) ----------------------------------
+    def queue_create(
+        self,
+        *,
+        platform: str,
+        triggered_by: str,
+        chat_id: int | None,
+        kind: str,
+        batch_after: list[str],
+        product_ids: list[str],
+    ) -> int:
+        with session(self._db_path) as conn:
+            cur = conn.execute(
+                "INSERT INTO run_queue (platform, triggered_by, chat_id, kind, batch_after, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (platform, triggered_by, chat_id, kind, json.dumps(batch_after), datetime.now(UTC).isoformat()),
+            )
+            queue_id = int(cur.lastrowid)
+            conn.executemany(
+                "INSERT INTO run_queue_items (queue_id, position, product_id) VALUES (?, ?, ?)",
+                [(queue_id, i, pid) for i, pid in enumerate(product_ids)],
+            )
+            return queue_id
+
+    def queue_item_done(self, queue_id: int, product_id: str) -> None:
+        """Removes one pending item for this product (names are not guaranteed
+        unique, so only the first match goes)."""
+        with session(self._db_path) as conn:
+            conn.execute(
+                "DELETE FROM run_queue_items WHERE rowid = ("
+                "SELECT rowid FROM run_queue_items WHERE queue_id = ? AND product_id = ? "
+                "ORDER BY position LIMIT 1)",
+                (queue_id, product_id),
+            )
+
+    def queue_close(self, queue_id: int) -> None:
+        with session(self._db_path) as conn:
+            conn.execute("DELETE FROM run_queue_items WHERE queue_id = ?", (queue_id,))
+            conn.execute("DELETE FROM run_queue WHERE id = ?", (queue_id,))
+
+    def list_open_queues(self) -> list[QueuedRun]:
+        """Runs that were cut off, oldest first. A queue with no pending item
+        left (it had effectively finished) is dropped on the way."""
+        with session(self._db_path) as conn:
+            rows = conn.execute("SELECT * FROM run_queue ORDER BY id").fetchall()
+            out: list[QueuedRun] = []
+            for row in rows:
+                ids = [
+                    r["product_id"]
+                    for r in conn.execute(
+                        "SELECT product_id FROM run_queue_items WHERE queue_id = ? ORDER BY position",
+                        (row["id"],),
+                    )
+                ]
+                if not ids:
+                    conn.execute("DELETE FROM run_queue WHERE id = ?", (row["id"],))
+                    continue
+                out.append(
+                    QueuedRun(
+                        queue_id=row["id"],
+                        platform=row["platform"],
+                        triggered_by=row["triggered_by"],
+                        chat_id=row["chat_id"],
+                        kind=row["kind"],
+                        batch_after=list(json.loads(row["batch_after"] or "[]")),
+                        product_ids=ids,
+                        created_at=row["created_at"],
+                    )
+                )
+            return out
+
     def clear_capped_flag(self, product_id: str, platform: str) -> None:
         with session(self._db_path) as conn:
             conn.execute(
@@ -326,4 +412,4 @@ def _row_to_state(row) -> ProductStateRow:
     )
 
 
-__all__ = ["StateRepository", "ProductStateRow", "RunReportRow", "OutcomeStatus"]
+__all__ = ["StateRepository", "ProductStateRow", "QueuedRun", "RunReportRow", "OutcomeStatus"]

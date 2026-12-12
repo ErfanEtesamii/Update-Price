@@ -177,6 +177,16 @@ def _truncate(text: str) -> str:
 # ===========================================================================
 
 _NO_ITEMS_TEXT = "هیچ موردی وجود ندارد."
+_LINE = "━━━━━━━━━━━━━━"
+
+
+def _bar(done: int, total: int, width: int = 12) -> str:
+    """Text progress bar, e.g. '▓▓▓▓▓░░░░░░░ 42٪'."""
+    if total <= 0:
+        return "░" * width
+    ratio = max(0.0, min(1.0, done / total))
+    filled = round(ratio * width)
+    return "▓" * filled + "░" * (width - filled) + f" {round(ratio * 100)}٪"
 
 
 def format_dry_run_banner(platform_label: str | None = None) -> str:
@@ -280,6 +290,7 @@ def format_final_digikala_report(
         )
         lines.append("")
     lines.append(f"📊 گزارش نهایی بروزرسانی {platform_label}")
+    lines.append(_LINE)
     lines.append(f"📅 تاریخ: {_today_jalali_date()}")
     if interrupted_note:
         lines.append("")
@@ -307,6 +318,7 @@ def format_final_digikala_report(
             + (f"{still_failing} کالا همچنان خطا دارد" if still_failing else "همه‌ی کالاهای خطادار موفق شدند")
         )
     lines.append("")
+    lines.append(_LINE)
     lines.append(
         f"⚠️ محدودشده در پلتفرم {platform_label} — برای تغییر نهایی تیکت ثبت کنید:"
     )
@@ -314,7 +326,7 @@ def format_final_digikala_report(
     lines.append("")
     lines.append("❌ کالاهای ناموفق:")
     lines.extend(_numbered_or_empty(not_corrected))
-    lines.append("")
+    lines.append(_LINE)
     lines.append(
         "✅ بروزرسانی با موفقیت کامل انجام شد."
         if not summary.failed
@@ -345,37 +357,39 @@ def format_status_message(progress: JobProgress | None, *, platform_label: str) 
     if progress.kind == "check":
         check_lines = [
             "🔍 در حال بررسی قیمت‌ها",
+            _LINE,
+            f"🛒 پلتفرم: {platform_label}",
             "",
-            f"پلتفرم: {platform_label}",
+            f"📈 پیشرفت: {progress.processed} / {progress.total}",
+            _bar(progress.processed, progress.total),
             "",
-            f"پیشرفت:\n{progress.processed} / {progress.total}",
-            "",
-            f"یکسان با شیت: {progress.success}",
-            f"تغییر نکرده: {progress.mismatched}",
-            f"خطا در خواندن: {progress.failed}",
+            f"✅ یکسان با شیت: {progress.success}",
+            f"🔸 تغییر نکرده: {progress.mismatched}",
+            f"❌ خطا در خواندن: {progress.failed}",
         ]
         if progress.current_product_name:
             check_lines.append("")
-            check_lines.append(f"محصول فعلی:\n{progress.current_product_name}")
+            check_lines.append(f"🔹 محصول فعلی:\n{progress.current_product_name}")
         return "\n".join(check_lines)
     lines = [
         "🟢 در حال اجرا",
+        _LINE,
+        f"🛒 پلتفرم: {platform_label}",
         "",
-        f"پلتفرم: {platform_label}",
+        f"📈 پیشرفت: {progress.processed} / {progress.total}",
+        _bar(progress.processed, progress.total),
         "",
-        f"پیشرفت:\n{progress.processed} / {progress.total}",
-        "",
-        f"موفق: {progress.success}",
-        f"محدودشده: {progress.capped}",
-        f"خطا: {progress.failed}",
-        f"ردشده: {progress.skipped}",
+        f"✅ موفق: {progress.success}",
+        f"⚠️ محدودشده: {progress.capped}",
+        f"❌ خطا: {progress.failed}",
+        f"⏭ ردشده: {progress.skipped}",
     ]
     if progress.round_no > 1:
         lines.append("")
         lines.append(f"🔁 دور مجدد {progress.round_no - 1}: {progress.round_total} کالا")
     if progress.current_product_name:
         lines.append("")
-        lines.append(f"محصول فعلی:\n{progress.current_product_name}")
+        lines.append(f"🔹 محصول فعلی:\n{progress.current_product_name}")
     return "\n".join(lines)
 
 
@@ -469,6 +483,7 @@ def format_price_check_report(
         )
         lines.append("")
     lines.append("🔍 گزارش بررسی قیمت‌ها")
+    lines.append(_LINE)
     lines.append(f"📅 تاریخ: {_today_jalali_date()}")
     if interrupted_note:
         lines.append("")
@@ -484,7 +499,7 @@ def format_price_check_report(
         result = results[platform]
         label = platform_display_name(platform)
         lines.append("")
-        lines.append("━━━━━━━━━━━━")
+        lines.append(_LINE)
         if result.platform_error:
             lines.append(f"{label} — ❌ بررسی این پلتفرم انجام نشد")
             if include_reasons:
@@ -562,11 +577,13 @@ def format_retry_failed_confirmation(
     only those products (see handlers._resolve_retry_failed_confirmation);
     "خیر" starts a new full process over every eligible product.
     """
-    lines = [f"{display_name} عزیز، در وضعیت فعلی {platform_label}:"]
+    lines = [f"🔁 کالاهای باقی‌مانده — {platform_label}", _LINE, f"{display_name} عزیز، در وضعیت فعلی {platform_label}:"]
     lines.extend(f"• {part}" for part in _backlog_breakdown(failed_count, unchecked_count))
     lines.append("")
-    lines.append("آیا فقط همین کالاها بررسی شوند؟")
-    lines.append("«بله» = فقط همین کالاها  |  «خیر» = شروع پردازش جدید برای همه کالاها")
+    lines.append(_LINE)
+    lines.append("❓ آیا فقط همین کالاها بررسی شوند؟")
+    lines.append("✅ «بله» = فقط همین کالاها")
+    lines.append("🔄 «خیر» = شروع پردازش جدید برای همه کالاها")
     return "\n".join(lines)
 
 
@@ -583,10 +600,10 @@ def format_retry_failed_scope_note(failed_count: int, unchecked_count: int) -> s
 
 
 def format_all_platforms_started_message(platform_labels: list[str]) -> str:
-    lines = ["🚀 پردازش همه‌ی پلتفرم‌ها شروع شد.", "", "ترتیب اجرا:"]
-    lines.extend(f"{i}. {label}" for i, label in enumerate(platform_labels, start=1))
+    lines = ["🚀 پردازش همه‌ی پلتفرم‌ها شروع شد.", _LINE, "📋 ترتیب اجرا:"]
+    lines.extend(f"   ▫️ {i}. {label}" for i, label in enumerate(platform_labels, start=1))
     lines.append("")
-    lines.append("هر پلتفرم پس از پایان کامل پلتفرم قبلی شروع می‌شود.")
+    lines.append("ℹ️ هر پلتفرم پس از پایان کامل پلتفرم قبلی شروع می‌شود.")
     return "\n".join(lines)
 
 
@@ -597,19 +614,19 @@ def format_all_platforms_finished_message(completed: int, total: int) -> str:
 def format_all_platforms_stopped_message(not_run_labels: list[str]) -> str:
     text = "⏹ پردازش همه‌ی پلتفرم‌ها متوقف شد."
     if not_run_labels:
-        text += "\n\nاجرا نشدند:\n" + "\n".join(f"• {label}" for label in not_run_labels)
+        text += "\n" + _LINE + "\n⏭ اجرا نشدند:\n" + "\n".join(f"   ▫️ {label}" for label in not_run_labels)
     return text
 
 
 def format_all_platforms_busy_message() -> str:
     return (
-        "پردازش دیگری در حال انجام است؛ برای اجرای همه‌ی پلتفرم‌ها ابتدا آن را "
+        "⏳ پردازش دیگری در حال انجام است؛ برای اجرای همه‌ی پلتفرم‌ها ابتدا آن را "
         "متوقف کنید یا منتظر پایانش بمانید."
     )
 
 
 def format_all_platforms_already_running_message() -> str:
-    return "پردازش همه‌ی پلتفرم‌ها از قبل در حال اجراست."
+    return "⏳ پردازش همه‌ی پلتفرم‌ها از قبل در حال اجراست."
 
 
 def format_apply_checked_confirmation(
@@ -621,19 +638,23 @@ def format_apply_checked_confirmation(
     """
     total = sum(count for _, count in platform_counts)
     lines = [
+        "🔍 کالاهای تغییرنکرده",
+        _LINE,
         f"{display_name} عزیز، {total} کالا قیمتشان با شیت یکسان نیست (تغییر نکرده):",
     ]
     lines.extend(
         f"• {platform_display_name(platform)}: {count} کالا" for platform, count in platform_counts
     )
     lines.append("")
-    lines.append("آیا می‌خواهید تغییر قیمت را روی این کالاها اعمال کنم؟")
-    lines.append("«بله» = شروع تغییر قیمت فقط همین کالاها  |  «خیر» = هیچ قیمتی تغییر نکند")
+    lines.append(_LINE)
+    lines.append("❓ آیا می‌خواهید تغییر قیمت را روی این کالاها اعمال کنم؟")
+    lines.append("✅ «بله» = شروع تغییر قیمت فقط همین کالاها")
+    lines.append("🚫 «خیر» = هیچ قیمتی تغییر نکند")
     return "\n".join(lines)
 
 
 def format_apply_checked_declined_message() -> str:
-    return "تغییر قیمتی انجام نشد؛ هیچ قیمتی روی پلتفرم‌ها عوض نشد."
+    return "🚫 تغییر قیمتی انجام نشد؛ هیچ قیمتی روی پلتفرم‌ها عوض نشد."
 
 
 def format_apply_checked_scope_note(
@@ -677,7 +698,7 @@ def format_retry_nothing_left_message(platform_label: str) -> str:
     products were already dealt with (e.g. by a parallel run or the hourly
     recheck), so there is nothing left to retry."""
     return (
-        f"در {platform_label} دیگر کالای ناموفق یا بررسی‌نشده‌ای باقی نمانده است؛ "
+        f"✨ در {platform_label} دیگر کالای ناموفق یا بررسی‌نشده‌ای باقی نمانده است؛ "
         "پردازشی شروع نشد."
     )
 
@@ -692,14 +713,16 @@ def format_parallel_run_confirmation(
     leaves the existing run untouched.
     """
     return (
+        "⚠️ پردازش در حال اجرا\n"
+        f"{_LINE}\n"
         f"{requester_display_name} عزیز، پردازش دیگری توسط {other_display_name} "
         f"برای پلتفرم {platform_label} در حال انجام است.\n\n"
-        "آیا می‌خواهید پردازشی موازی این پردازش اجرا کنید؟"
+        "❓ آیا می‌خواهید پردازشی موازی این پردازش اجرا کنید؟"
     )
 
 
 def format_parallel_run_declined_message() -> str:
-    return "پردازش جدید شروع نشد؛ پردازش در حال اجرا بدون تغییر ادامه می‌یابد."
+    return "🚫 پردازش جدید شروع نشد؛ پردازش در حال اجرا بدون تغییر ادامه می‌یابد."
 
 
 def format_stop_confirmation() -> str:
@@ -709,21 +732,23 @@ def format_stop_confirmation() -> str:
     with the stop; "خیر" leaves the run untouched.
     """
     return (
+        "⏹ توقف پردازش\n"
+        f"{_LINE}\n"
         "پس از توقف پردازش، تاریخچه پردازش کالا تا اینجای کار از بین می‌رود.\n\n"
-        "آیا مایل به توقف هستید؟"
+        "❓ آیا مایل به توقف هستید؟"
     )
 
 
 def format_stop_cancelled_message() -> str:
-    return "توقف لغو شد؛ پردازش همچنان در حال اجراست."
+    return "▶️ توقف لغو شد؛ پردازش همچنان در حال اجراست."
 
 
 def format_stop_requested_message() -> str:
-    return "⏹ درخواست توقف ثبت شد.\n\nپردازش فعلی تکمیل می‌شود و اجرای بعدی متوقف خواهد شد."
+    return "⏹ درخواست توقف ثبت شد.\n" + _LINE + "\nپردازش فعلی تکمیل می‌شود و اجرای بعدی متوقف خواهد شد."
 
 
 def format_stopped_message(processed_count: int) -> str:
-    return f"⏹ اجرا متوقف شد.\n\nتعداد پردازش‌شده:\n{processed_count}"
+    return f"⏹ اجرا متوقف شد.\n{_LINE}\n📦 تعداد پردازش‌شده: {processed_count}"
 
 
 def format_no_active_run_message() -> str:
@@ -737,14 +762,16 @@ def format_clear_database_confirmation() -> str:
     history; "خیر" leaves everything untouched.
     """
     return (
-        "با این کار تاریخچه‌ی کامل دیتابیس (وضعیت موفق/ناموفق/محدودشده‌ی همه "
-        "کالاها و آخرین اجراها) و فایل لاگ برنامه برای همیشه پاک می‌شود.\n\n"
-        "آیا مطمئن هستید؟"
+        "🧹 پاکسازی داده‌ی گزارش\n" + _LINE + "\n"
+        "با این کار داده‌ی گزارش اکسل (وضعیت موفق/ناموفق/محدودشده‌ی همه "
+        "کالاها و تاریخچه‌ی اجراها) برای همیشه پاک می‌شود. فایل لاگ برنامه "
+        "دست‌نخورده می‌ماند.\n\n"
+        "❓ آیا مطمئن هستید؟"
     )
 
 
 def format_clear_database_cancelled_message() -> str:
-    return "پاکسازی لغو شد."
+    return "🚫 پاکسازی لغو شد."
 
 
 def format_clear_database_blocked_message() -> str:
@@ -758,19 +785,12 @@ def format_clear_database_blocked_message() -> str:
     )
 
 
-def format_clear_database_result_message(*, db_cleared: bool, log_cleared: bool) -> str:
-    """The one result message for "🧹 پاکسازی دیتابیس", covering both the
-    full-success and the partial-failure case — never silent about which
-    part did or didn't happen (db and log are cleared independently; see
-    handlers._handle_clear_database_confirmed).
-    """
-    if db_cleared and log_cleared:
-        return "✅ دیتابیس و لاگ برنامه پاکسازی شد."
-    if db_cleared and not log_cleared:
-        return "⚠️ دیتابیس پاک شد ولی پاکسازی لاگ با خطا مواجه شد."
-    if not db_cleared and log_cleared:
-        return "⚠️ لاگ برنامه پاک شد ولی پاکسازی دیتابیس با خطا مواجه شد."
-    return "❌ پاکسازی دیتابیس و لاگ هر دو با خطا مواجه شدند."
+def format_clear_database_result_message(*, db_cleared: bool) -> str:
+    """Result of "🧹 پاکسازی دیتابیس": it clears only the data behind the
+    price-status Excel report; the log file is left alone."""
+    if db_cleared:
+        return "✅ داده‌ی گزارش اکسل پاکسازی شد. (لاگ برنامه دست‌نخورده ماند.)"
+    return "❌ پاکسازی داده‌ی گزارش اکسل با خطا مواجه شد."
 
 
 def format_change_notice(display_name: str, platform_label: str) -> str:

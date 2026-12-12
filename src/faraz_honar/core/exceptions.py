@@ -40,6 +40,28 @@ class PlatformAuthError(PlatformAPIError):
     """Authentication/token failure talking to a platform API."""
 
 
+class PanelLoginRequired(PlatformAuthError):
+    """The DigiKala seller-panel browser session is not logged in (never was, or
+    the panel's own refresh failed). A human must log in again (reCAPTCHA + SMS
+    OTP); nothing can fix this automatically."""
+
+    def __init__(self, message: str = "DigiKala panel login required."):
+        super().__init__(message, status_code=401, retryable=False)
+
+
+class PanelLoginError(PlatformAuthError):
+    """The automated panel login (phone number + SMS code) did not complete.
+
+    `stage` says where it stopped: "page" (login page not loaded), "phone" (phone field
+    not found / not accepted), "code" (no code supplied in time, cancelled, wrong or
+    expired), "session" (code accepted but the panel still reports no session).
+    """
+
+    def __init__(self, message: str, *, stage: str):
+        super().__init__(message, status_code=401, retryable=False)
+        self.stage = stage
+
+
 class VariantResolutionError(PlatformAPIError):
     """Could not determine the platform-specific product identifier."""
 

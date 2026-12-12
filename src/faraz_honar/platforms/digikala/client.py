@@ -52,6 +52,7 @@ from faraz_honar.core.exceptions import (
     PlatformAuthError,
     VariantResolutionError,
 )
+from faraz_honar.core.activity import clear_activity, set_activity
 from faraz_honar.core.models import Product
 from faraz_honar.platforms.base import PlatformClient
 from faraz_honar.platforms.digikala.auth import TokenManager
@@ -79,6 +80,12 @@ _WRITE_METHODS = frozenset({"PUT", "PATCH", "POST", "DELETE"})
 # DigikalaClient.prepare_price_check): one request per _SEARCH_PAGE_SIZE
 # variants instead of one search (or several) per product.
 _MAX_CATALOG_PAGES = 100
+# A timed-out / dropped catalog page is retried (the server's link is flaky at times); giving
+# up on the first hiccup would drop the whole run to one search per product (very slow).
+_CATALOG_PAGE_RETRY_WAITS = (3.0, 8.0, 20.0)
+# Below this many products a price update searches per product instead of listing
+# the whole variant catalog (a listing costs about as many requests as this).
+_CATALOG_PRELOAD_MIN_PRODUCTS = 30
 
 # HTTP 429 handling (see DigikalaClient._request).
 _RATE_LIMIT_MAX_RETRIES = 4
@@ -328,6 +335,30 @@ class DigikalaClient(PlatformClient):
             )
         return int(price_sale)
 
+    def known_current_price(self, variant_id: str) -> int | None:
+        item = self._last_resolved_item_by_variant.get(variant_id)
+        price_sale = None if item is None else item.get("price_sale")
+        return int(price_sale) if price_sale is not None else None
+
+    def get_price_boundary(self, variant_id: str) -> tuple[int, int]:
+        """Read-only: the (min, max) selling price DigiKala allows for this variant
+        right now (`GET /pricing/price-stats/{variant_id}/boundary`, default price).
+
+        A target inside this range needs only a normal `update_price`; a target
+        outside it can only become valid by changing the reference price (see
+        reference_price_tickets.py)."""
+        response = self._request("GET", f"/open-api/v1/pricing/price-stats/{variant_id}/boundary")
+        self._raise_for_error_status(response, context="price boundary")
+        boundary = (response.json().get("data") or {}).get("default_price_boundary") or {}
+        try:
+            return int(boundary["min_allowed_price"]), int(boundary["max_allowed_price"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise PlatformAPIError(
+                f"DigiKala variant {variant_id} boundary response has no default_price_boundary "
+                f"min/max: {response.text[:300]}",
+                retryable=False,
+            ) from exc
+
     def _fetch_variant_detail(self, variant_id: str) -> dict:
         response = self._request("GET", f"{_VARIANTS_PATH}/{variant_id}")
         self._raise_for_error_status(response, context="variant detail fetch")
@@ -349,18 +380,16 @@ class DigikalaClient(PlatformClient):
         index: dict[str, list[dict]] = {}
         try:
             for page in range(1, _MAX_CATALOG_PAGES + 1):
-                response = self._request(
-                    "GET", _VARIANTS_PATH, params={"page": page, "size": _SEARCH_PAGE_SIZE}
-                )
-                self._raise_for_error_status(response, context="variant catalog listing")
-                body = response.json().get("data", {})
+                body = self._get_catalog_page(page)
                 for item in body.get("items", []):
                     for code in _dkp_codes_of_item(item):
                         index.setdefault(code, []).append(item)
                 total_pages = body.get("pager", {}).get("total_pages", page)
+                set_activity(f"scan:{self.name}", f"📚 خواندن کاتالوگ دیجی‌کالا: صفحه {page} از {total_pages}")
                 if page >= total_pages:
                     break
         except Exception as exc:  # noqa: BLE001 - optimisation only; fall back to searching
+            clear_activity(f"scan:{self.name}")
             logger.warning(
                 "DigiKala %s: could not list the variant catalog for the price check (%s); "
                 "falling back to one search per product.",
@@ -368,6 +397,7 @@ class DigikalaClient(PlatformClient):
                 exc,
             )
             return
+        clear_activity(f"scan:{self.name}")
         self._catalog_by_dkp = index
         logger.info(
             "DigiKala %s: price check preloaded %d DKP code(s) from the variant catalog.",
@@ -375,9 +405,68 @@ class DigikalaClient(PlatformClient):
             len(index),
         )
 
+    def _get_catalog_page(self, page: int) -> dict:
+        """One page of the variant catalog, retrying transient network failures."""
+        for wait in (*_CATALOG_PAGE_RETRY_WAITS, None):
+            try:
+                response = self._request(
+                    "GET", _VARIANTS_PATH, params={"page": page, "size": _SEARCH_PAGE_SIZE}
+                )
+                self._raise_for_error_status(response, context="variant catalog listing")
+                clear_activity(f"net:{self.name}")
+                return response.json().get("data", {})
+            except PlatformAPIError as exc:
+                if wait is None or not exc.retryable:
+                    raise
+                logger.warning(
+                    "DigiKala %s: catalog page %d failed (%s); retrying in %.0fs.", self.name, page, exc, wait
+                )
+                set_activity(f"net:{self.name}", f"⚠️ دیجی‌کالا ({self.name}): خطای شبکه در صفحه {page} کاتالوگ؛ تلاش مجدد تا {wait:.0f} ثانیه دیگر")
+                time.sleep(wait)
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def list_variant_items(self) -> list[dict]:
+        """Every variant of the account (read-only, paged, ~N/50 requests). Unlike
+        prepare_price_check this raises on failure: callers that act on the whole
+        list (the reference-price raise) must not work from a partial one."""
+        items: list[dict] = []
+        try:
+            return self._scan_all_variants(items)
+        finally:
+            clear_activity(f"scan:{self.name}")
+
+    def _scan_all_variants(self, items: list[dict]) -> list[dict]:
+        for page in range(1, _MAX_CATALOG_PAGES + 1):
+            body = self._get_catalog_page(page)
+            items.extend(body.get("items", []))
+            total_pages = body.get("pager", {}).get("total_pages", page)
+            set_activity(f"scan:{self.name}", f"📚 خواندن کاتالوگ دیجی‌کالا: صفحه {page} از {total_pages} ({len(items)} تنوع)")
+            logger.info("DigiKala %s: variant scan page %d/%s (%d variants so far)", self.name, page, total_pages, len(items))
+            if page >= total_pages:
+                break
+        return items
+
     def finish_price_check(self) -> None:
         self._catalog_by_dkp = None
         self._last_resolved_item_by_variant.clear()
+
+    def prepare_price_update(self, product_count: int = 0) -> None:
+        """Bulk-reads the variant catalog once for an update run: products whose
+        price needs no change then cost no request at all (the one-search-per-
+        product lookup was ~5 s each). Same lookup rules as the single search
+        (sellable first, inactive-only falls back to the search), and any failure
+        just leaves the per-product search in place.
+
+        Only worth it for big runs: the listing is a fixed ~20+ requests, so a
+        small run (e.g. the few products re-priced after a reference-price
+        ticket) is faster with one search each."""
+        if product_count < _CATALOG_PRELOAD_MIN_PRODUCTS:
+            self._catalog_by_dkp = None
+            return
+        self.prepare_price_check()
+
+    def finish_price_update(self) -> None:
+        self.finish_price_check()
 
     # -- Price update (confirmed contract, from your tested script + the spec) -----
     def update_price(self, variant_id: str, new_price: int) -> None:
@@ -684,4 +773,4 @@ def _pick_variant(sellable: list[dict], dkp_code: str, product: Product) -> dict
             len(sellable),
             [i.get("id") for i in sellable],
         )
-    return sellable[0]
+    return sellable[0]

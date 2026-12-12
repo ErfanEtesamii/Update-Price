@@ -1,7 +1,7 @@
 [project]
 name = "faraz-honar"
 version = "0.1.0"
-description = "Multi-platform product price updater (Google Sheet source, DigiKala first) controlled via Bale."
+description = "Multi-platform product price updater (Google Sheet source, DigiKala first) controlled via Telegram."
 requires-python = ">=3.11"
 dependencies = [
     "requests>=2.31",
@@ -13,6 +13,7 @@ dependencies = [
     "APScheduler>=3.10",
     "PyYAML>=6.0",
     "jdatetime>=5.0",
+    "playwright>=1.44",
 ]
 
 [project.optional-dependencies]

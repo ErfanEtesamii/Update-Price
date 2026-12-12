@@ -20,14 +20,28 @@ BTN_LAST_STATUS = "📊 گزارش"
 # Read-only: compares every platform's live prices with the sheet and lists the
 # products whose price differs (handlers._handle_check_prices).
 BTN_CHECK_PRICES = "🔍 چک و بررسی قیمت‌ها"
-BTN_STATUS = "📊 وضعیت اجرا"
+BTN_STATUS = "📊 وضعیت اجرای قیمت‌ها"
 BTN_STOP = "⏹ توقف اجرا"
 BTN_BACK = "🔙 بازگشت"
 
-# Arms the bot to accept the NEXT .xlsx document sent in this chat as the new
-# product source (see handlers.py::document_message_handler); the file is
-# used in place of a Google Sheet for every subsequent run/check.
-BTN_SEND_EXCEL = "📤 ارسال اکسل محصولات"
+# Main-menu sections (each opens its own keyboard with the related buttons + back).
+BTN_SECTION_PRICE = "💰 تغییر قیمت"
+BTN_SECTION_REFERENCE = "📝 قیمت مرجع"
+BTN_SECTION_TOOLS = "🛠 گزارش و ابزارها"
+# Top-level split: the automatic pipeline vs. every manual price / reference button.
+BTN_SECTION_AUTO = "🤖 فرایند اتوماتیک"
+BTN_SECTION_MANUAL = "🖐 فرایند دستی"
+BTN_AUTO_STATUS = "🔄 بررسی وضعیت"
+
+# DigiKala reference-price change (capped products -> support ticket in the seller
+# panel). BTN_CONTINUE / BTN_CANCEL answer the "log in to the panel, then continue" step.
+BTN_REFERENCE_PRICE = "📝 مرجع کالاهای سقف‌خورده"
+BTN_REFERENCE_STATUS = "🔎 وضعیت قیمت مرجع"
+BTN_NETWORK_STATUS = "🌐 وضعیت شبکه"
+BTN_TICKET_STATUS = "🎫 نتیجه‌ی تیکت‌ها"
+BTN_RAISE_REFERENCE = "🔝 هم‌سطح‌سازی مرجع کل کالاها"
+BTN_CONTINUE = "✅ ادامه"
+BTN_CANCEL = "❌ انصراف"
 
 # Last platform button in the "📦 انتخاب پلتفرم" submenu: runs every platform
 # one after another (see handlers._start_all_platforms_run).
@@ -80,14 +94,86 @@ def platform_from_button_label(label: str) -> str | None:
 def build_main_menu_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         [
-            [BTN_SELECT_PLATFORM, BTN_CHECK_PRICES],
-            [BTN_LAST_STATUS, BTN_STATUS],
-            [BTN_SEND_EXCEL],
-            [BTN_STOP, BTN_CLEAR_DATABASE],
+            [BTN_SECTION_AUTO, BTN_SECTION_MANUAL],
+            [BTN_SECTION_TOOLS],
         ],
         resize_keyboard=True,
         is_persistent=True,
     )
+
+
+def build_manual_section_keyboard() -> ReplyKeyboardMarkup:
+    """Every manual price-change and reference-price button in one place."""
+    return ReplyKeyboardMarkup(
+        [
+            [BTN_SELECT_PLATFORM, BTN_CHECK_PRICES],
+            [BTN_REFERENCE_PRICE, BTN_RAISE_REFERENCE],
+            [BTN_TICKET_STATUS, BTN_REFERENCE_STATUS],
+            [BTN_STATUS, BTN_STOP],
+            [BTN_BACK],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def build_auto_keyboard(platforms: list[str]) -> ReplyKeyboardMarkup:
+    """Automatic process: one button per platform (+ all of them), status, stop."""
+    labels = [platform_button_label(p) for p in platforms]
+    rows = [labels[i : i + _SUBMENU_BUTTONS_PER_ROW] for i in range(0, len(labels), _SUBMENU_BUTTONS_PER_ROW)]
+    if len(platforms) > 1:
+        rows.append([BTN_ALL_PLATFORMS])
+    rows.append([BTN_AUTO_STATUS, BTN_STOP])
+    rows.append([BTN_BACK])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
+
+
+def build_price_section_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [BTN_SELECT_PLATFORM, BTN_CHECK_PRICES],
+            [BTN_STATUS, BTN_STOP],
+            [BTN_BACK],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def build_reference_section_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [BTN_REFERENCE_PRICE, BTN_RAISE_REFERENCE],
+            [BTN_TICKET_STATUS, BTN_REFERENCE_STATUS],
+            [BTN_BACK],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def build_tools_section_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [BTN_LAST_STATUS, BTN_NETWORK_STATUS],
+            [BTN_CLEAR_DATABASE],
+            [BTN_BACK],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def build_cancel_only_keyboard() -> ReplyKeyboardMarkup:
+    """Shown while the bot waits for the SMS code: only the escape hatch."""
+    return ReplyKeyboardMarkup([[BTN_CANCEL]], resize_keyboard=True, is_persistent=False)
+
+
+build_continue_keyboard_cancel_only = build_cancel_only_keyboard
+
+
+def build_continue_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup([[BTN_CONTINUE, BTN_CANCEL]], resize_keyboard=True, is_persistent=False)
 
 
 def build_platform_submenu_keyboard(platforms: list[str]) -> ReplyKeyboardMarkup:

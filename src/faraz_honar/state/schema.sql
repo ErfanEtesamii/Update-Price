@@ -53,3 +53,25 @@ CREATE TABLE IF NOT EXISTS run_product_results (
 
 CREATE INDEX IF NOT EXISTS idx_run_product_results_run
     ON run_product_results (run_id);
+
+-- Runs that are in flight, so an interrupted one (service restart, crash) can
+-- continue where it stopped. One row per run, one item row per product that
+-- has not been processed yet; each item is deleted as soon as its product has
+-- a result, and the whole run is deleted when it ends (finished or stopped by
+-- the person). Anything still here at startup was cut off.
+CREATE TABLE IF NOT EXISTS run_queue (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform      TEXT    NOT NULL,
+    triggered_by  TEXT    NOT NULL,
+    chat_id       INTEGER,
+    kind          TEXT    NOT NULL,
+    batch_after   TEXT    NOT NULL DEFAULT '[]',
+    created_at    TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS run_queue_items (
+    queue_id    INTEGER NOT NULL REFERENCES run_queue(id) ON DELETE CASCADE,
+    position    INTEGER NOT NULL,
+    product_id  TEXT    NOT NULL,
+    PRIMARY KEY (queue_id, position)
+);

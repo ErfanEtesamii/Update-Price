@@ -169,6 +169,23 @@ _CATALOG_CACHE_TTL_SECONDS = 300.0
 _WRITE_METHODS = frozenset({"PUT", "PATCH", "POST", "DELETE"})
 
 
+# HTTP 429 handling (see SnappShopClient._request) -- same policy as DigiKala:
+# wait up to a minute, retry the same request, give up after a few tries.
+_RATE_LIMIT_MAX_RETRIES = 4
+_RATE_LIMIT_BACKOFF_SECONDS = 15.0  # used when no Retry-After; doubles per retry
+_RATE_LIMIT_MAX_WAIT_SECONDS = 60.0  # upper bound for any single wait
+
+
+def _retry_after_seconds(response: object) -> float | None:
+    """The `Retry-After` header as seconds, or None when missing/non-numeric."""
+    try:
+        raw = getattr(response, "headers", None).get("Retry-After")
+        value = float(raw)
+    except Exception:  # noqa: BLE001 - header parsing must never break a request
+        return None
+    return value if value > 0 else None
+
+
 def _toman_to_rial(toman: int) -> int:
     # Same factor as sheets/mapping.py::toman_to_rial, kept as a separate,
     # SnappShop-local copy on purpose: this conversion is specifically about
@@ -270,8 +287,15 @@ class SnappShopClient(PlatformClient):
         read_delay_seconds: float = 1.0,
         write_delay_seconds: float = 2.0,
         proxy_url: str | None = None,
+        rate_limit_max_retries: int = _RATE_LIMIT_MAX_RETRIES,
+        rate_limit_backoff_seconds: float = _RATE_LIMIT_BACKOFF_SECONDS,
     ):
         self.name = name
+        # HTTP 429: wait (Retry-After, else exponential backoff capped at
+        # _RATE_LIMIT_MAX_WAIT_SECONDS) and retry the SAME request instead of
+        # failing the product. 0 retries = old behaviour (429 is a failure).
+        self._rate_limit_max_retries = max(0, rate_limit_max_retries)
+        self._rate_limit_backoff_seconds = rate_limit_backoff_seconds
         # Human-readable label used in every log/error message below, and
         # the exact env var names to mention in the "not configured" error
         # — both differ per account (e.g. Isfahan's are
@@ -601,23 +625,42 @@ class SnappShopClient(PlatformClient):
             "Content-Type": "application/json",
         }
 
-        self._throttle(method)
-        try:
-            response = requests.request(
-                method,
-                url,
-                headers=headers,
-                json=json_body,
-                params=params,
-                timeout=self._timeout,
-                proxies=self._proxies,
-            )
-        except requests.RequestException as exc:
-            raise PlatformAPIError(
-                f"SnappShop request failed ({method} {path}): {exc}", retryable=True
-            ) from exc
+        attempt = 0
+        while True:
+            self._throttle(method)
+            try:
+                response = requests.request(
+                    method,
+                    url,
+                    headers=headers,
+                    json=json_body,
+                    params=params,
+                    timeout=self._timeout,
+                    proxies=self._proxies,
+                )
+            except requests.RequestException as exc:
+                raise PlatformAPIError(
+                    f"SnappShop request failed ({method} {path}): {exc}", retryable=True
+                ) from exc
 
-        return response
+            if response.status_code != 429 or attempt >= self._rate_limit_max_retries:
+                return response
+
+            wait = _retry_after_seconds(response)
+            if wait is None:
+                wait = self._rate_limit_backoff_seconds * (2**attempt)
+            wait = min(wait, _RATE_LIMIT_MAX_WAIT_SECONDS)
+            attempt += 1
+            logger.warning(
+                "%s rate limit (HTTP 429) on %s %s; waiting %.0fs before retry %d/%d",
+                self._display_name,
+                method,
+                path,
+                wait,
+                attempt,
+                self._rate_limit_max_retries,
+            )
+            time.sleep(wait)
 
     def _throttle(self, method: str) -> None:
         # Identical throttling strategy to DigikalaClient._throttle — see

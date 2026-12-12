@@ -160,6 +160,21 @@ def _index_of(header: list[str], wanted: str, *, required: bool) -> int | None:
     return None
 
 
+def _unique_id(name: str, display_name: str | None, used: set[str]) -> str:
+    """`name` for its first row; "name | اسم جدید" (then "#2", "#3"...) for
+    later rows that share the same `name`."""
+    candidate = name
+    if candidate in used:
+        candidate = f"{name} | {display_name}" if display_name and display_name != name else name
+        n = 2
+        base = candidate
+        while candidate in used:
+            candidate = f"{base} #{n}"
+            n += 1
+    used.add(candidate)
+    return candidate
+
+
 def rows_to_products(
     header: list[str],
     rows: list[list[str]],
@@ -199,6 +214,12 @@ def rows_to_products(
         return value or None
 
     products: list[Product] = []
+    # `name` ("اسم") is NOT unique: a regular row and its "مناسبتی" twin share it
+    # while pointing at DIFFERENT listings (different DKPs/codes). The id must be
+    # unique or every id-keyed lookup (retry/apply, state DB, reports) collapses
+    # the two rows into one. First occurrence keeps the plain name (existing
+    # state stays valid); later duplicates get a suffix.
+    used_ids: set[str] = set()
     for row_idx, row in enumerate(rows):
         # Some rows only have the cleaned display name ("اسم جدید") and an
         # empty "اسم" cell. Fall back to it so those rows are not mistaken
@@ -256,7 +277,7 @@ def rows_to_products(
 
         products.append(
             Product(
-                internal_id=name,
+                internal_id=_unique_id(name, display_name, used_ids),
                 name=display_name or name,
                 reference_price=reference_price,
                 target_price=target_price,

@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import logging
 import ssl
+import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import TypeVar
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -25,6 +28,46 @@ _SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets.readonly",
     "https://www.googleapis.com/auth/drive.readonly",
 ]
+
+
+_T = TypeVar("_T")
+
+# Waits (seconds) before the 2nd, 3rd and 4th attempt of a Google Sheets read.
+_RETRY_WAITS: tuple[float, ...] = (3.0, 8.0, 20.0)
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """A network blip (DNS failure, reset, timeout) or a Google 429/5xx - worth
+    trying again. Config problems (bad key, wrong gid, 403/404) are not."""
+    if isinstance(exc, (requests.exceptions.RequestException, OSError)):
+        return True
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status is None:
+        status = getattr(exc, "code", None)
+    return isinstance(status, int) and (status == 429 or status >= 500)
+
+
+def with_retries(
+    action: Callable[[], _T],
+    *,
+    what: str,
+    waits: tuple[float, ...] = _RETRY_WAITS,
+    sleep: Callable[[float], None] = time.sleep,
+) -> _T:
+    """Runs `action`, retrying short network outages so one DNS hiccup does not
+    fail a whole check. The last error is re-raised unchanged."""
+    for attempt in range(len(waits) + 1):
+        try:
+            return action()
+        except Exception as exc:  # noqa: BLE001 - classified right below
+            if attempt == len(waits) or not _is_transient(exc):
+                raise
+            logger.warning(
+                "%s failed (%s: %s); retrying in %.0fs (attempt %d/%d)",
+                what, type(exc).__name__, str(exc)[:160], waits[attempt], attempt + 2, len(waits) + 1,
+            )
+            sleep(waits[attempt])
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 class _Tls12Adapter(HTTPAdapter):
@@ -139,9 +182,12 @@ class GoogleSheetsProductSource(ProductSource):
             f"Worksheet with gid={self._worksheet_gid} not found in spreadsheet {self._sheet_id}"
         )
 
-    def fetch_products(self) -> list[Product]:
+    def _read_sheet(self):
         worksheet = self._open_worksheet()
-        all_values: list[list[str]] = worksheet.get_all_values()
+        return worksheet, worksheet.get_all_values()
+
+    def fetch_products(self) -> list[Product]:
+        worksheet, all_values = with_retries(self._read_sheet, what="Reading the Google Sheet")
         header_row_idx = _find_header_row(all_values)
         header = all_values[header_row_idx]
         data_rows = all_values[header_row_idx + 1 :]
@@ -167,12 +213,15 @@ def _fetch_cell_colors(worksheet, all_values: list[list[str]]) -> list[list[RGB 
         if not n_rows or not n_cols:
             return None
         title = worksheet.title.replace("'", "''")
-        metadata = worksheet.spreadsheet.fetch_sheet_metadata(
-            params={
-                "includeGridData": "true",
-                "ranges": f"'{title}'!A1:{_column_letters(n_cols)}{n_rows}",
-                "fields": "sheets(data(startRow,startColumn,rowData(values(effectiveFormat(backgroundColor)))))",
-            }
+        metadata = with_retries(
+            lambda: worksheet.spreadsheet.fetch_sheet_metadata(
+                params={
+                    "includeGridData": "true",
+                    "ranges": f"'{title}'!A1:{_column_letters(n_cols)}{n_rows}",
+                    "fields": "sheets(data(startRow,startColumn,rowData(values(effectiveFormat(backgroundColor)))))",
+                }
+            ),
+            what="Reading the sheet cell colors",
         )
         grid = metadata["sheets"][0]["data"][0]
         start_row = grid.get("startRow", 0)
