@@ -29,6 +29,9 @@ from faraz_honar.telegram_bot.sending import send_message_with_retry
 logger = logging.getLogger(__name__)
 
 _MONITOR_KEY = "connection_monitor"
+# Unexpected-bug alerts have their own window, so a long network cooldown
+# never hides a crash.
+_BUG_ALERT_COOLDOWN_SECONDS = 30 * 60
 
 
 def alert_recipient(settings: Settings) -> int | None:
@@ -52,6 +55,7 @@ class ConnectionMonitor:
         self._settings = settings
         self._cooldown = max(1, settings.telegram_alert_cooldown_minutes) * 60
         self._last_alert_at: float | None = None
+        self._last_bug_alert_at: float | None = None
         self._first_error_at: float | None = None
         self._errors_since_alert = 0
 
@@ -80,9 +84,12 @@ class ConnectionMonitor:
 
     def record_other_error(self, now: float | None = None) -> bool:
         now = time.monotonic() if now is None else now
-        if not self.should_alert(now):
+        if not self._settings.telegram_alerts_enabled:
             return False
-        self._last_alert_at = now
+        last = self._last_bug_alert_at
+        if last is not None and now - last < _BUG_ALERT_COOLDOWN_SECONDS:
+            return False
+        self._last_bug_alert_at = now
         return True
 
 

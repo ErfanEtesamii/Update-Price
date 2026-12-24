@@ -214,7 +214,7 @@ class Settings(BaseSettings):
     # TELEGRAM_ALLOWED_USER_IDS entry). Set to false to silence them.
     telegram_alerts_enabled: bool = Field(default=True, alias="TELEGRAM_ALERTS_ENABLED")
     # Minimum minutes between two connectivity alerts (outage storms = 1 alert).
-    telegram_alert_cooldown_minutes: int = Field(default=30, alias="TELEGRAM_ALERT_COOLDOWN_MINUTES")
+    telegram_alert_cooldown_minutes: int = Field(default=360, alias="TELEGRAM_ALERT_COOLDOWN_MINUTES")
     # Timeout (seconds) for every Telegram request. The old default was 5s,
     # far too low for a slow/unstable link.
     telegram_request_timeout_seconds: float = Field(default=30.0, alias="TELEGRAM_REQUEST_TIMEOUT_SECONDS")

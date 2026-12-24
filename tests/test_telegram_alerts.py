@@ -60,6 +60,14 @@ def test_monitor_one_alert_per_cooldown_window():
     assert send and count == 4  # 3 suppressed + this one
 
 
+def test_network_cooldown_does_not_hide_bug_alerts():
+    m = alerts.ConnectionMonitor(_settings(telegram_alert_cooldown_minutes=180))
+    assert m.record_network_error(now=1000.0)[0]
+    assert m.record_other_error(now=1001.0)
+    assert not m.record_other_error(now=1002.0)
+    assert m.record_other_error(now=1001.0 + 1800.0)
+
+
 def test_monitor_disabled_never_alerts():
     m = alerts.ConnectionMonitor(_settings(telegram_alerts_enabled=False))
     assert m.record_network_error(now=1.0)[0] is False
