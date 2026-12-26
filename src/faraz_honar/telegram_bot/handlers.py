@@ -2135,6 +2135,11 @@ async def _run_reference_job(
 # -- Continuing runs cut off by a restart ---------------------------------------
 
 
+def _channel(application) -> str:
+    settings = application.bot_data.get("settings")
+    return getattr(settings, "channel", "telegram")
+
+
 async def resume_interrupted_runs(application) -> None:
     """post_init hook: continues every run that was cut off (service restart or
     crash) with just the products it had not reached. A run the person stopped,
@@ -2143,7 +2148,7 @@ async def resume_interrupted_runs(application) -> None:
     if service is None:
         return
     try:
-        queues = await asyncio.to_thread(service.state_repository.list_open_queues)
+        queues = await asyncio.to_thread(service.state_repository.list_open_queues, _channel(application))
     except Exception:  # noqa: BLE001 - never block startup
         logger.exception("Reading the interrupted runs failed")
         return
@@ -2736,6 +2741,7 @@ async def _execute_run(
         kind=resume_kind,
         batch_after=tuple(batch_after or ()),
         replaces=resume_replaces,
+        channel=_channel(context.application),
     )
 
     try:

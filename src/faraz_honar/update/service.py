@@ -161,6 +161,7 @@ class ResumeInfo:
     kind: str  # "run" | "retry" | "apply_checked" | "batch"
     batch_after: tuple[str, ...] = ()
     replaces: int | None = None
+    channel: str = "telegram"  # which bot started it, and so which one resumes it
 
 
 class PriceUpdateService:
@@ -606,6 +607,7 @@ class PriceUpdateService:
                     kind=resume.kind,
                     batch_after=list(resume.batch_after),
                     product_ids=[p.internal_id for p in products],
+                    channel=resume.channel,
                 )
                 if resume.replaces is not None:
                     self._state_repository.queue_close(resume.replaces)

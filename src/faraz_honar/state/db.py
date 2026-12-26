@@ -52,12 +52,29 @@ def _run_migrations(conn: sqlite3.Connection) -> None:
         conn.execute(f"PRAGMA user_version = {_LATEST_USER_VERSION}")
 
 
+def _add_run_queue_channel(conn: sqlite3.Connection) -> None:
+    """run_queue.channel for databases created before it existed. The write
+    lock is taken before looking, so two bot processes starting together
+    cannot both try to add the column."""
+    conn.execute("BEGIN IMMEDIATE")
+    columns = [row["name"] for row in conn.execute("PRAGMA table_info(run_queue)")]
+    if "channel" not in columns:
+        conn.execute("ALTER TABLE run_queue ADD COLUMN channel TEXT NOT NULL DEFAULT 'telegram'")
+        # Rows from before this column were never resumed (post_init was not
+        # being called), so they may be arbitrarily old: drop them rather than
+        # start changing prices from a stale list on the first start.
+        conn.execute("DELETE FROM run_queue_items")
+        conn.execute("DELETE FROM run_queue")
+    conn.commit()
+
+
 def init_db(db_path: Path) -> None:
     conn = connect(db_path)
     try:
         conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
         conn.commit()
         _run_migrations(conn)
+        _add_run_queue_channel(conn)
     finally:
         conn.close()
 

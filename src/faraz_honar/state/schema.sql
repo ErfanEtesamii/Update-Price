@@ -66,7 +66,8 @@ CREATE TABLE IF NOT EXISTS run_queue (
     chat_id       INTEGER,
     kind          TEXT    NOT NULL,
     batch_after   TEXT    NOT NULL DEFAULT '[]',
-    created_at    TEXT    NOT NULL
+    created_at    TEXT    NOT NULL,
+    channel       TEXT    NOT NULL DEFAULT 'telegram'
 );
 
 CREATE TABLE IF NOT EXISTS run_queue_items (

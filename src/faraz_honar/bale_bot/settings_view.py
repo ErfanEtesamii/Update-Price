@@ -48,6 +48,8 @@ class BaleSettingsView:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
 
+    channel = "bale"
+
     def display_name(self, chat_id: int) -> str:
         return self._settings.bale_display_name(chat_id)
 

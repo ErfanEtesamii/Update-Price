@@ -493,6 +493,13 @@ class Settings(BaseSettings):
         return self.data_dir / "tokens.json"
 
     @property
+    def channel(self) -> str:
+        """Which bot these settings belong to (the Bale bot gets "bale" through
+        BaleSettingsView). Interrupted runs are stored per channel, so on a
+        shared DATA_DIR each bot only resumes its own."""
+        return "telegram"
+
+    @property
     def run_telegram(self) -> bool:
         return self.run_bots.strip().lower() in ("both", "telegram")
 

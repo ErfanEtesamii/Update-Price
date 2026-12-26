@@ -22,6 +22,7 @@ from faraz_honar.bale_bot.settings_view import BaleSettingsView
 from faraz_honar.config import Settings
 from faraz_honar.core.exceptions import ConfigurationError
 from faraz_honar.telegram_bot import alerts
+from faraz_honar.telegram_bot.bot import _on_startup
 from faraz_honar.telegram_bot.handlers import menu_message_handler, start_command
 from faraz_honar.telegram_bot.state import PlatformJobManager
 from faraz_honar.update.service import PriceUpdateService
@@ -55,7 +56,7 @@ def build_bale_application(
         .get_updates_read_timeout(timeout + 10.0)
         .get_updates_write_timeout(timeout)
         .get_updates_pool_timeout(timeout)
-        .post_init(alerts.send_startup_notice)
+        .post_init(_on_startup)
     )
     proxy = (settings.bale_proxy_url or "").strip()
     if proxy:

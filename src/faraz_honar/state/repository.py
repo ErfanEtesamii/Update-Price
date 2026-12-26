@@ -43,6 +43,7 @@ class QueuedRun:
     batch_after: list[str]
     product_ids: list[str]
     created_at: str
+    channel: str = "telegram"
 
 
 @dataclass
@@ -299,12 +300,16 @@ class StateRepository:
         kind: str,
         batch_after: list[str],
         product_ids: list[str],
+        channel: str = "telegram",
     ) -> int:
         with session(self._db_path) as conn:
             cur = conn.execute(
-                "INSERT INTO run_queue (platform, triggered_by, chat_id, kind, batch_after, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (platform, triggered_by, chat_id, kind, json.dumps(batch_after), datetime.now(UTC).isoformat()),
+                "INSERT INTO run_queue (platform, triggered_by, chat_id, kind, batch_after, created_at, channel) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    platform, triggered_by, chat_id, kind, json.dumps(batch_after),
+                    datetime.now(UTC).isoformat(), channel,
+                ),
             )
             queue_id = int(cur.lastrowid)
             conn.executemany(
@@ -329,11 +334,13 @@ class StateRepository:
             conn.execute("DELETE FROM run_queue_items WHERE queue_id = ?", (queue_id,))
             conn.execute("DELETE FROM run_queue WHERE id = ?", (queue_id,))
 
-    def list_open_queues(self) -> list[QueuedRun]:
+    def list_open_queues(self, channel: str | None = None) -> list[QueuedRun]:
         """Runs that were cut off, oldest first. A queue with no pending item
         left (it had effectively finished) is dropped on the way."""
         with session(self._db_path) as conn:
-            rows = conn.execute("SELECT * FROM run_queue ORDER BY id").fetchall()
+            rows = conn.execute(
+                "SELECT * FROM run_queue WHERE ?1 IS NULL OR channel = ?1 ORDER BY id", (channel,)
+            ).fetchall()
             out: list[QueuedRun] = []
             for row in rows:
                 ids = [
@@ -349,6 +356,7 @@ class StateRepository:
                 out.append(
                     QueuedRun(
                         queue_id=row["id"],
+                        channel=row["channel"],
                         platform=row["platform"],
                         triggered_by=row["triggered_by"],
                         chat_id=row["chat_id"],

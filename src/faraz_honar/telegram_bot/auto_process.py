@@ -329,7 +329,12 @@ def run_from_snapshot(state: dict, label: str) -> AutoRun:
 def _persist(context, run: AutoRun) -> None:
     from faraz_honar.update import auto_state_store as store
 
-    store.save(_data_dir(context), snapshot(run))
+    store.save(_data_dir(context), snapshot(run), _channel(context.application))
+
+
+def _channel(application) -> str:
+    settings = application.bot_data.get("settings")
+    return getattr(settings, "channel", "telegram")
 
 
 def owns_queue(application, queue) -> bool:
@@ -340,7 +345,7 @@ def owns_queue(application, queue) -> bool:
     settings = application.bot_data.get("settings")
     if settings is None or queue.kind != "apply_checked":
         return False
-    state = store.load(settings.data_dir)
+    state = store.load(settings.data_dir, _channel(application))
     if not state or state.get("platform") != queue.platform:
         return False
     stages = {key: status for key, status, _note in state.get("stages", [])}
@@ -418,7 +423,8 @@ async def resume_auto_process(application) -> None:
     service = application.bot_data.get("service")
     if settings is None or service is None:
         return
-    state = store.load(settings.data_dir)
+    channel = _channel(application)
+    state = store.load(settings.data_dir, channel)
     if not state:
         return
     chat_id = state.get("chat_id")
@@ -427,7 +433,7 @@ async def resume_auto_process(application) -> None:
     if age > MAX_RESUME_AGE_SECONDS:
         # Down for so long that the sheet and the platforms have moved on: a fresh
         # start is the safe choice, not a continuation of stale findings.
-        store.clear(settings.data_dir)
+        store.clear(settings.data_dir, channel)
         if chat_id is not None:
             with contextlib.suppress(Exception):
                 await application.bot.send_message(
@@ -441,7 +447,7 @@ async def resume_auto_process(application) -> None:
     queue = [state["platform"], *(state.get("after") or [])]
     valid = [p for p in queue if p in service.available_platforms]
     if chat_id is None or not valid:
-        store.clear(settings.data_dir)
+        store.clear(settings.data_dir, channel)
         return
     context = SimpleNamespace(application=application, bot=application.bot, user_data={})
     chain: list[AutoRun] = []
@@ -530,7 +536,7 @@ async def run_pipeline(context, run: AutoRun) -> None:
         runs.pop(run.platform, None)
 
     if stopped or not run.after:
-        store.clear(_data_dir(context))
+        store.clear(_data_dir(context), _channel(context.application))
     await refresh()
     final_text = format_final_message(run, stopped=stopped, failed=failed)
     context.application.bot_data.setdefault(AUTO_LAST_KEY, {})[run.platform] = final_text
@@ -717,7 +723,9 @@ async def _stage_update(h, context, run: AutoRun) -> None:
     queue = None
     if resuming:
         service = h._service(context)
-        open_queues = await asyncio.to_thread(service.state_repository.list_open_queues)
+        open_queues = await asyncio.to_thread(
+            service.state_repository.list_open_queues, _channel(context.application)
+        )
         queue = next(
             (q for q in open_queues if q.platform == run.platform and q.kind == "apply_checked"), None
         )

@@ -2712,7 +2712,7 @@ class _QueueRepo:
         self.queues = queues
         self.closed: list[int] = []
 
-    def list_open_queues(self):
+    def list_open_queues(self, channel=None):
         return list(self.queues)
 
     def queue_close(self, queue_id):
@@ -3058,7 +3058,7 @@ def _isolated_auto_state(tmp_path, monkeypatch):
     """The automatic process keeps a state file in the data dir; never in the real one."""
     from faraz_honar.update import auto_state_store
 
-    monkeypatch.setattr(auto_state_store, "_path", lambda data_dir: tmp_path / "auto_state_test.json")
+    monkeypatch.setattr(auto_state_store, "_path", lambda data_dir, channel: tmp_path / "auto_state_test.json")
     monkeypatch.setattr(auto_process, "LOCK_POLL_SECONDS", 0.01)
     monkeypatch.setattr(auto_process, "LOCK_WAIT_SECONDS", 0.05)
     return tmp_path

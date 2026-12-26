@@ -21,7 +21,6 @@ async def _on_startup(application: Application) -> None:
     restart/crash cut off."""
     await alerts.send_startup_notice(application)
     await resume_auto_process(application)
-    await resume_auto_process(application)
     await resume_interrupted_runs(application)
 
 

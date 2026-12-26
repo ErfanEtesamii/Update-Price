@@ -182,6 +182,11 @@ async def _run_all(
             await application.start()
             await application.updater.start_polling(bootstrap_retries=-1)
             started.append(application)
+            # Only run_polling() calls post_init by itself; this loop replaces
+            # it, so the startup notice and the resume of cut-off runs are
+            # started here.
+            if application.post_init:
+                await application.post_init(application)
 
         names = ", ".join(service.available_platforms) or "(none)"
         logger.info("Bot(s) ready (%d running). Available platforms: %s", len(started), names)
@@ -214,7 +219,7 @@ def main() -> int:
         applications = build_applications(settings, service)
     except ConfigurationError as exc:
         logger.error("Cannot start the bot(s): %s", exc)
-        logger.error("Set TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_USER_IDS in .env and try again.")
+        logger.error("Check RUN_BOTS and the matching bot token/allowed user ids in .env, then try again.")
         return 1
 
     try:

@@ -17,12 +17,15 @@ logger = logging.getLogger(__name__)
 FILE_NAME = "auto_process_state.json"
 
 
-def _path(data_dir: Path) -> Path:
-    return Path(data_dir) / FILE_NAME
+def _path(data_dir: Path, channel: str) -> Path:
+    # One file per bot: Telegram and Bale share the data directory, and each
+    # must continue only its own process. Telegram keeps the original name.
+    name = FILE_NAME if channel == "telegram" else f"auto_process_state_{channel}.json"
+    return Path(data_dir) / name
 
 
-def save(data_dir: Path, state: dict) -> None:
-    path = _path(data_dir)
+def save(data_dir: Path, state: dict, channel: str = "telegram") -> None:
+    path = _path(data_dir, channel)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
@@ -32,9 +35,9 @@ def save(data_dir: Path, state: dict) -> None:
         logger.warning("Could not save the automatic-process state", exc_info=True)
 
 
-def load(data_dir: Path) -> dict | None:
+def load(data_dir: Path, channel: str = "telegram") -> dict | None:
     try:
-        raw = json.loads(_path(data_dir).read_text(encoding="utf-8"))
+        raw = json.loads(_path(data_dir, channel).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
@@ -43,8 +46,8 @@ def load(data_dir: Path) -> dict | None:
     return raw if isinstance(raw, dict) and raw.get("platform") else None
 
 
-def clear(data_dir: Path) -> None:
+def clear(data_dir: Path, channel: str = "telegram") -> None:
     try:
-        _path(data_dir).unlink(missing_ok=True)
+        _path(data_dir, channel).unlink(missing_ok=True)
     except OSError:
         logger.warning("Could not remove the automatic-process state file", exc_info=True)
