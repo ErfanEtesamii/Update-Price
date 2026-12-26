@@ -204,6 +204,14 @@ class Settings(BaseSettings):
         default=2.0, alias="WOOCOMMERCE_WRITE_DELAY_SECONDS"
     )
 
+    # Which bot(s) THIS process should run: "both" (default, previous
+    # behavior), "telegram" or "bale". Lets Telegram and Bale run as two
+    # separate OS processes/services (e.g. two NSSM services, same
+    # AppDirectory) instead of inside one process, while both still point
+    # at the SAME DATA_DIR and therefore the same state.db — see
+    # main.py::build_applications and README "Running Bale separately".
+    run_bots: str = Field(default="both", alias="RUN_BOTS")
+
     # Telegram
     telegram_bot_token: str | None = Field(default=None, alias="TELEGRAM_BOT_TOKEN")
     telegram_allowed_user_ids: str = Field(default="", alias="TELEGRAM_ALLOWED_USER_IDS")
@@ -483,6 +491,14 @@ class Settings(BaseSettings):
         if self.order_sync_data_dir is not None:
             return self.order_sync_data_dir / "digikala2_tokens.json"
         return self.data_dir / "tokens.json"
+
+    @property
+    def run_telegram(self) -> bool:
+        return self.run_bots.strip().lower() in ("both", "telegram")
+
+    @property
+    def run_bale(self) -> bool:
+        return self.run_bots.strip().lower() in ("both", "bale")
 
     @property
     def state_db_path(self) -> Path:

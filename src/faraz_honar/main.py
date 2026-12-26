@@ -94,29 +94,53 @@ def build_service(settings: Settings) -> PriceUpdateService:
 def build_applications(
     settings: Settings, service: PriceUpdateService
 ) -> list[Application]:
-    """Telegram is required (as before). Bale is built alongside it only
-    when BALE_BOT_TOKEN is configured, so existing deployments that
-    haven't set up Bale yet keep working unchanged with Telegram alone.
+    """Which bot(s) THIS process builds is controlled by RUN_BOTS
+    ("both"/"telegram"/"bale", default "both" — see config.py). This lets
+    Telegram and Bale run either in one process (the original setup) or as
+    two separate processes/services, each with RUN_BOTS set to just its
+    own bot but pointed at the same DATA_DIR, so they still share the one
+    state.db (same PriceUpdateService data, built fresh in each process
+    from that shared DB).
 
-    Both bots are handed the SAME PlatformJobManager instance (not one
-    each) — that's what stops a Telegram-triggered run and a
-    Bale-triggered run from ever processing the same platform at once;
-    see telegram_bot/state.py.
+    Both bots, when built in the SAME process, are handed the SAME
+    PlatformJobManager instance (not one each) — that's what stops a
+    Telegram-triggered run and a Bale-triggered run from ever processing
+    the same platform at once; see telegram_bot/state.py. IMPORTANT: that
+    lock is in-process memory only. Split across two processes (RUN_BOTS
+    set differently in each), there is no cross-process lock — the two
+    processes could in theory both start a run for the same platform at
+    the same moment. In practice a manual run is operator-triggered and
+    takes a visible "already running" reply within the SAME process, so
+    this only matters if two people manage to click "run" in Telegram and
+    Bale within the same instant; if that risk matters to you, keep
+    RUN_BOTS=both (one process, real mutual exclusion) instead.
     """
     job_manager = PlatformJobManager()
 
     applications: list[Application] = []
 
-    telegram_app = build_telegram_application(settings, service)
-    telegram_app.bot_data["job_manager"] = job_manager
-    applications.append(telegram_app)
+    if settings.run_telegram:
+        telegram_app = build_telegram_application(settings, service)
+        telegram_app.bot_data["job_manager"] = job_manager
+        applications.append(telegram_app)
 
-    if settings.bale_bot_token:
-        bale_app = build_bale_application(settings, service, job_manager=job_manager)
-        applications.append(bale_app)
-        logger.info("Bale bot configured — running alongside Telegram, sharing the same state.")
-    else:
-        logger.info("BALE_BOT_TOKEN is not set — running the Telegram bot only.")
+    if settings.run_bale:
+        if not settings.bale_bot_token:
+            if settings.run_bots.strip().lower() == "bale":
+                raise ConfigurationError(
+                    "RUN_BOTS=bale but BALE_BOT_TOKEN is not configured."
+                )
+            logger.info("BALE_BOT_TOKEN is not set — running the Telegram bot only.")
+        else:
+            bale_app = build_bale_application(settings, service, job_manager=job_manager)
+            applications.append(bale_app)
+            if settings.run_telegram:
+                logger.info("Bale bot configured — running alongside Telegram in this process, sharing the same state.")
+            else:
+                logger.info("Running the Bale bot only in this process (RUN_BOTS=bale).")
+
+    if not applications:
+        raise ConfigurationError(f"RUN_BOTS={settings.run_bots!r} starts no bot in this process.")
 
     return applications
 

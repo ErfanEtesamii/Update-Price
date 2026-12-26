@@ -131,6 +131,38 @@ with the Telegram one in the same process. Both bots:
 Leaving `BALE_BOT_TOKEN` blank keeps previous behavior exactly: the
 Telegram bot runs on its own.
 
+### Running Bale separately (two processes/services)
+
+By default (`RUN_BOTS=both`) Telegram and Bale run inside **one** process,
+which is what gives them a real, shared mutual-exclusion lock per
+platform. If instead you want two separate OS processes — e.g. two NSSM
+services — run `python -m faraz_honar.main` once with `RUN_BOTS=telegram`
+and once with `RUN_BOTS=bale`, **both pointed at the same `DATA_DIR`**
+(same folder, so both open the same `state.db`). They'll still share the
+product history and every run's results, same as before.
+
+What you give up by splitting them: the per-platform "already running"
+lock (`PlatformJobManager`) only exists in one process's memory, so it no
+longer stops the two processes from both starting a run for the same
+platform at the exact same instant (within one process, it still works
+exactly as before). If someone could plausibly trigger the same platform
+from both bots within the same second, keep `RUN_BOTS=both` instead.
+
+Two NSSM services from the same checkout, differing only in `RUN_BOTS`:
+
+```powershell
+nssm install FarazHonarPriceUpdater-Telegram C:\UpdatePrice\venv\Scripts\python.exe -m faraz_honar.main
+nssm set FarazHonarPriceUpdater-Telegram AppDirectory C:\UpdatePrice
+nssm set FarazHonarPriceUpdater-Telegram AppEnvironmentExtra RUN_BOTS=telegram
+
+nssm install FarazHonarPriceUpdater-Bale C:\UpdatePrice\venv\Scripts\python.exe -m faraz_honar.main
+nssm set FarazHonarPriceUpdater-Bale AppDirectory C:\UpdatePrice
+nssm set FarazHonarPriceUpdater-Bale AppEnvironmentExtra RUN_BOTS=bale
+
+nssm start FarazHonarPriceUpdater-Telegram
+nssm start FarazHonarPriceUpdater-Bale
+```
+
 ## Still needed from you
 
 1. **Target price column confirmation** — `config/sheet_mapping.yaml`
