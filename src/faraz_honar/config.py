@@ -219,6 +219,90 @@ class Settings(BaseSettings):
     # far too low for a slow/unstable link.
     telegram_request_timeout_seconds: float = Field(default=30.0, alias="TELEGRAM_REQUEST_TIMEOUT_SECONDS")
 
+    # Bale — runs as a SECOND, independent control bot alongside Telegram
+    # (see bale_bot/bot.py and main.py::build_applications), sharing the
+    # exact same PriceUpdateService/StateRepository/PlatformJobManager as
+    # the Telegram bot, so a run started from either one is visible to, and
+    # mutually exclusive with, the other. Bale speaks a Telegram-Bot-API-
+    # compatible schema, so the same python-telegram-bot library is reused
+    # as pure transport, only with the base URLs below pointed at Bale.
+    # Field names mirror the TELEGRAM_* ones one-for-one; see
+    # bale_bot/settings_view.py, which exposes them under the generic
+    # telegram_* attribute names that handlers.py/alerts.py/auth.py already
+    # read from `context.application.bot_data["settings"]`.
+    bale_bot_token: str | None = Field(default=None, alias="BALE_BOT_TOKEN")
+    bale_api_base_url: str = Field(default="https://tapi.bale.ai/bot", alias="BALE_API_BASE_URL")
+    bale_file_base_url: str = Field(default="https://tapi.bale.ai/file/bot", alias="BALE_FILE_BASE_URL")
+    bale_allowed_user_ids: str = Field(default="", alias="BALE_ALLOWED_USER_IDS")
+    bale_proxy_url: str | None = Field(default=None, alias="BALE_PROXY_URL")
+    bale_alerts_enabled: bool = Field(default=True, alias="BALE_ALERTS_ENABLED")
+    bale_alert_cooldown_minutes: int = Field(default=30, alias="BALE_ALERT_COOLDOWN_MINUTES")
+    bale_request_timeout_seconds: float = Field(default=30.0, alias="BALE_REQUEST_TIMEOUT_SECONDS")
+    bale_chat_ids: str = Field(default="", alias="BALE_CHAT_IDS")
+    bale_admin_chat_id: int | None = Field(default=None, alias="BALE_ADMIN_CHAT_ID")
+    bale_chat_id_1: str = Field(default="", alias="BALE_CHAT_ID_1")
+    bale_chat_id_2: str = Field(default="", alias="BALE_CHAT_ID_2")
+    bale_chat_id_3: str = Field(default="", alias="BALE_CHAT_ID_3")
+    bale_chat_id_4: str = Field(default="", alias="BALE_CHAT_ID_4")
+    bale_chat_id_5: str = Field(default="", alias="BALE_CHAT_ID_5")
+    bale_chat_id_6: str = Field(default="", alias="BALE_CHAT_ID_6")
+    bale_chat_id_7: str = Field(default="", alias="BALE_CHAT_ID_7")
+    bale_chat_id_8: str = Field(default="", alias="BALE_CHAT_ID_8")
+    bale_chat_id_9: str = Field(default="", alias="BALE_CHAT_ID_9")
+    bale_chat_id_10: str = Field(default="", alias="BALE_CHAT_ID_10")
+    bale_chat_name_1: str = Field(default="", alias="BALE_CHAT_NAME_1")
+    bale_chat_name_2: str = Field(default="", alias="BALE_CHAT_NAME_2")
+    bale_chat_name_3: str = Field(default="", alias="BALE_CHAT_NAME_3")
+    bale_chat_name_4: str = Field(default="", alias="BALE_CHAT_NAME_4")
+    bale_chat_name_5: str = Field(default="", alias="BALE_CHAT_NAME_5")
+    bale_chat_name_6: str = Field(default="", alias="BALE_CHAT_NAME_6")
+    bale_chat_name_7: str = Field(default="", alias="BALE_CHAT_NAME_7")
+    bale_chat_name_8: str = Field(default="", alias="BALE_CHAT_NAME_8")
+    bale_chat_name_9: str = Field(default="", alias="BALE_CHAT_NAME_9")
+    bale_chat_name_10: str = Field(default="", alias="BALE_CHAT_NAME_10")
+
+    @field_validator("bale_admin_chat_id", mode="before")
+    @classmethod
+    def _blank_bale_admin_chat_id_is_unset(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip() == "":
+            return None
+        return value
+
+    @property
+    def bale_allowed_user_ids_set(self) -> set[int]:
+        return {
+            int(part.strip())
+            for part in self.bale_allowed_user_ids.split(",")
+            if part.strip()
+        }
+
+    @property
+    def bale_chat_ids_set(self) -> set[int]:
+        return {
+            int(part.strip())
+            for part in self.bale_chat_ids.split(",")
+            if part.strip()
+        }
+
+    def _numbered_bale_chat_entries(self) -> list[tuple[int, str]]:
+        entries: list[tuple[int, str]] = []
+        for n in range(1, _NUMBERED_CHAT_SLOTS + 1):
+            raw_id = getattr(self, f"bale_chat_id_{n}").strip()
+            if not raw_id:
+                continue
+            entries.append((int(raw_id), getattr(self, f"bale_chat_name_{n}").strip()))
+        return entries
+
+    @property
+    def bale_numbered_chat_ids_set(self) -> set[int]:
+        return {chat_id for chat_id, _ in self._numbered_bale_chat_entries()}
+
+    def bale_display_name(self, chat_id: int) -> str:
+        for entry_id, name in self._numbered_bale_chat_entries():
+            if entry_id == chat_id and name:
+                return name
+        return str(chat_id)
+
     # DigiKala seller-panel browser session (reference-price tickets; see
     # platforms/digikala/panel_session.py). "chrome" = the Chrome installed on this PC;
     # empty = Playwright's bundled Chromium.

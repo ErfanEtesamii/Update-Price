@@ -108,6 +108,29 @@ When set, each `TELEGRAM_CHAT_ID_N` (N = 1..10) is:
 shown in that notice for the matching `TELEGRAM_CHAT_ID_N`; if left blank,
 the raw chat id is shown instead. See `.env.example` for the exact format.
 
+### Running Bale alongside Telegram
+
+Set `BALE_BOT_TOKEN` (plus `BALE_ALLOWED_USER_IDS` and whichever
+`BALE_CHAT_ID_N` / `BALE_CHAT_NAME_N` / `BALE_CHAT_IDS` / `BALE_ADMIN_CHAT_ID`
+you need — see `.env.example`) and `python -m faraz_honar.main` starts a
+**second**, independent control bot on Bale's Bot API, polling in parallel
+with the Telegram one in the same process. Both bots:
+
+- read and write the **same** `DATA_DIR/state.db` (one `PriceUpdateService`
+  / `StateRepository`, handed to both), so a price check or update started
+  from one bot is immediately visible in the other's menus and reports;
+- share **one** lock per platform (`PlatformJobManager`), so a run
+  triggered from Telegram and a run triggered from Bale for the same
+  platform can never execute at the same time — the second one is told
+  the platform is already busy, exactly as a second Telegram click would
+  be;
+- have **independent** authorization and recipient lists — `BALE_*` is a
+  fully separate allowlist/chat-id set from `TELEGRAM_*`; someone allowed
+  on one bot isn't automatically allowed on the other.
+
+Leaving `BALE_BOT_TOKEN` blank keeps previous behavior exactly: the
+Telegram bot runs on its own.
+
 ## Still needed from you
 
 1. **Target price column confirmation** — `config/sheet_mapping.yaml`
